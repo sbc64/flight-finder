@@ -241,7 +241,7 @@ Test the myth that VPN location affects flight prices. Flight Finder can scrape 
 
 ### How it works
 
-1. An [ExpressVPN](https://www.expressvpn.com) sidecar container runs alongside Flight Finder
+1. An ExpressVPN or Mullvad (via Tailscale) sidecar runs alongside Flight Finder
 2. For each scrape run, Flight Finder routes Playwright through the VPN's SOCKS5 proxy
 3. All browser signals align to the target country (see full list below)
 4. Your local (no VPN) price is always captured as a baseline
@@ -293,12 +293,44 @@ Only Playwright traffic goes through the VPN. Database, Redis, and web UI traffi
 </details>
 
 <details>
-<summary>Supported countries</summary>
+<summary>Browser country profiles</summary>
 
 US, GB, DE, FR, ES, IT, NL, IE, JP, KR, IN, AU, CA, MX, BR, AR, CO, TH, SG, HK
 
 Each country profile aligns: locale, timezone, Accept-Language header, and geolocation to match the VPN exit point. Currency stays user-controlled (independent from VPN country).
 </details>
+
+### Mullvad through Tailscale
+
+This integration uses the [Mullvad VPN add-on purchased through Tailscale](https://tailscale.com/kb/1258/mullvad-exit-nodes). A standalone Mullvad account or ExpressVPN activation code does not enable it. Grant the dedicated Flight Finder device access to Mullvad in the Tailscale admin console (or through your tailnet policy). If Tailnet Lock is enabled, sign the Mullvad exit nodes as described in Tailscale's documentation.
+
+For an existing production Compose deployment running a Flight Finder version with this provider:
+
+1. Supply `TS_AUTHKEY` through your shell or secret manager for initial device enrollment. Keep the existing deployment's environment variables supplied too; do not put credentials in files.
+2. Start the Tailscale services and rebuild their bridge:
+
+   ```bash
+   docker compose -f docker-compose.prod.yml -f docker-compose.mullvad.yml up -d --build
+   ```
+
+3. Grant the device named `flight-finder-mullvad` Mullvad access in Tailscale. Set `TS_HOSTNAME` before startup if you need a different device name. The named state volume preserves enrollment across restarts; `TS_AUTHKEY` can be omitted after enrollment.
+4. In **Settings → VPN Price Comparison**, select **Mullvad (Tailscale)**, enter comparison country codes such as `DE, US, GB`, and click **Save VPN settings**. Saving also checks daemon readiness and whether Mullvad exits are available. Countries must have an available Mullvad exit; the browser profiles listed above provide matching locale and timezone settings.
+
+For a source checkout, build the updated app with `docker build -t flight-finder:local .` and supply `FF_IMAGE=flight-finder FF_IMAGE_TAG=local` to the Compose command. Keep using the Mullvad overlay for subsequent Compose operations. Use one VPN overlay at a time.
+
+The Tailscale daemon runs in [userspace networking mode](https://tailscale.com/kb/1112/userspace-networking). Only VPN comparison browser sessions use its SOCKS5 proxy; baseline scrapes, the web UI, database, and Redis keep their ordinary network route. The overlay needs no TUN device or `NET_ADMIN`, does not publish proxy/control ports, and does not modify the host's Tailscale configuration. Do not mount a personal or shared daemon socket into the bridge.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `TS_AUTHKEY` | unset | Initial Tailscale enrollment; supplied only to the daemon |
+| `TS_HOSTNAME` | `flight-finder-mullvad` | Dedicated device name |
+| `TAILSCALE_IMAGE` | `docker.io/tailscale/tailscale:stable` | Daemon and bridge CLI image; set a version or digest to pin it |
+| `TAILSCALE_VPN_API_URL` | `http://tailscale-vpn:8000` | App-to-bridge control endpoint |
+| `TAILSCALE_VPN_SOCKS_URL` | `socks5://tailscale:1055` | App browser proxy; the bridge must probe the same proxy |
+
+The last two variables are wired automatically by the overlay. Country switching discovers available Mullvad exits from Tailscale, selects one deterministically, verifies Mullvad egress through that proxy, and checks the public IP's country against the app's GeoIP database. An unavailable or unverifiable country fails the run. Disconnect clears only the exit-node selection and keeps the device logged into Tailscale.
+
+An interrupted or uncertain switch blocks further bridge mutations and can quarantine travel execution. Stop affected workers, verify the dedicated daemon's state, restart `tailscale-vpn` if its uncertainty latch is set, then follow the administrator recovery workflow in [API.md](API.md). Never automatically acknowledge recovery based only on the readiness endpoint. No live Mullvad account is needed to run the simulated bridge tests: `node --test scripts/tailscale-vpn-bridge.test.mjs`.
 
 ## Requirements
 
@@ -896,7 +928,7 @@ npm run dev
 | LLM | Anthropic, OpenAI, Google, Claude Code, Codex, Ollama, llama.cpp, or vLLM |
 | Charts | Plotly.js (interactive) |
 | Cron | Built-in (node-cron) or external trigger |
-| VPN | ExpressVPN sidecar (Docker, SOCKS5 proxy) |
+| VPN | ExpressVPN or Mullvad via Tailscale (Docker, SOCKS5 proxy) |
 </details>
 
 ### Image verification and staging

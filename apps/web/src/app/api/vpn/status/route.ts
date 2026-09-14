@@ -1,22 +1,25 @@
 import { apiSuccess } from '@/lib/api-response';
 import { prisma } from '@/lib/prisma';
+import { createVpnProvider } from '@/lib/scraper/vpn';
 
 export async function GET() {
   const config = await prisma.extractionConfig.findFirst({ where: { id: 'singleton' } });
 
   const vpnProvider = config?.vpnProvider ?? 'none';
-  const hasActivationCode = !!config?.vpnActivationCode;
-  const isConfigured = vpnProvider !== 'none' && hasActivationCode;
+  const hasActivationCode = !!config?.vpnActivationCode || !!process.env.EXPRESSVPN_CODE;
+  const isConfigured = vpnProvider === 'mullvad' || (vpnProvider === 'expressvpn' && hasActivationCode);
 
   // Check if the sidecar is reachable
   let sidecarReachable = false;
+  let hasLocations = true;
   if (isConfigured) {
     try {
-      const apiUrl = process.env.EXPRESSVPN_API_URL || 'http://expressvpn:8000';
-      const res = await fetch(`${apiUrl}/v1/status`, { signal: AbortSignal.timeout(3000) });
-      sidecarReachable = res.ok;
+      const provider = createVpnProvider(vpnProvider === 'mullvad' ? 'mullvad' : 'expressvpn');
+      await provider.getStatus();
+      sidecarReachable = true;
+      if (vpnProvider === 'mullvad') hasLocations = (await provider.listLocations()).length > 0;
     } catch {
-      // Sidecar not running
+      hasLocations = false;
     }
   }
 
@@ -24,6 +27,6 @@ export async function GET() {
     provider: vpnProvider,
     configured: isConfigured,
     sidecarRunning: sidecarReachable,
-    ready: isConfigured && sidecarReachable,
+    ready: isConfigured && sidecarReachable && hasLocations,
   });
 }

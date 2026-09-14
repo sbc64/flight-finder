@@ -138,6 +138,18 @@ describe.skipIf(process.env.TRAVEL_INTEGRATION_TESTS !== '1')('persistent travel
     expect(status.quarantinedAt).toBeInstanceOf(Date);
     expect(JSON.stringify(status)).not.toMatch(/private-user|private-password|other\.test/);
   });
+  it('isolates Mullvad traffic and fences workers when its proxy configuration changes', async () => {
+    await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { vpnProvider: 'mullvad' } });
+    vi.stubEnv('TAILSCALE_VPN_API_URL', 'http://tailscale.test:8000');
+    vi.stubEnv('TAILSCALE_VPN_SOCKS_URL', 'socks5://tailscale.test:1055');
+    const lease = await acquire('vpn');
+    expect(lease.id).toBe('vpn');
+    expect((await acquire()).id).toBe('browser');
+    expect(await getTravelAdmission()).toMatchObject({ systemWide: false, vpnEnabled: true });
+    vi.stubEnv('TAILSCALE_VPN_SOCKS_URL', 'socks5://different.test:1055');
+    expect(await renewTravelLease(lease)).toBe(false);
+    expect((await getTravelAdmission()).quarantinedAt).toBeInstanceOf(Date);
+  });
   it('detects changed configuration on heartbeat without waiting for another worker', async () => {
     const lease = await acquire();
     await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { vpnProvider: 'expressvpn' } });

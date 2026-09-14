@@ -83,6 +83,13 @@
       "saveFailed": "Falha ao salvar"
     },
     "vpn": {
+      "ready": "Pronto",
+      "provider": "Provedor VPN",
+      "disabled": "Desativada",
+      "countries": "Países (códigos de duas letras separados por vírgulas)",
+      "saveSettings": "Salvar configurações VPN",
+      "savedUnavailable": "Configurações salvas, mas a VPN está indisponível. Verifique o contêiner e o acesso do dispositivo.",
+      "mullvadSetup": "Ative o <link>complemento Mullvad no Tailscale</link>, inicie o contêiner Mullvad do Flight Finder e conceda acesso ao Mullvad ao dispositivo. Não é necessário um código de ativação aqui.",
       "title": "Comparação de Preços via VPN",
       "hint": "Teste o mito: os preços dos voos mudam de acordo com a localização da sua VPN?",
       "statusConnected": "Conectado",

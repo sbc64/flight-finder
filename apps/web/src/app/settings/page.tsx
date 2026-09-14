@@ -9,6 +9,7 @@ import { AvatarPicker } from '@/components/AvatarPicker/AvatarPicker';
 import { ThemePicker } from '@/components/ThemePicker/ThemePicker';
 import { ReachGuide } from '@/components/ReachGuide/ReachGuide';
 import { HotelMapAdmin } from '@/components/hotels/HotelMapAdmin';
+import { VpnPreferences, type VpnLiveStatus } from '@/components/VpnPreferences/VpnPreferences';
 import { PROVIDER_METADATA, LOCAL_PROVIDERS, CLI_PROVIDERS } from '@/lib/scraper/provider-metadata';
 import { isThemeId, DEFAULT_THEME, type ThemeId } from '@/lib/theme';
 import styles from './page.module.css';
@@ -57,7 +58,7 @@ export default function SettingsPage() {
   const [vpnCodeSaving, setVpnCodeSaving] = useState(false);
   const [vpnCodeMessage, setVpnCodeMessage] = useState('');
   const [hasVpnCode, setHasVpnCode] = useState(false);
-  const [vpnLive, setVpnLive] = useState<{ configured: boolean; sidecarRunning: boolean; ready: boolean } | null>(null);
+  const [vpnLive, setVpnLive] = useState<VpnLiveStatus | null>(null);
   const [detectedProviders, setDetectedProviders] = useState<string[]>([]);
   const [configuringProvider, setConfiguringProvider] = useState<string | null>(null);
   const [providerKeyInput, setProviderKeyInput] = useState('');
@@ -588,6 +589,7 @@ export default function SettingsPage() {
               type="button"
               className={`${styles.vpnCard} ${vpnProvider === 'expressvpn' && hasVpnCode ? styles.vpnCardActive : ''}`}
               onClick={() => {
+                setVpnProvider('expressvpn');
                 if (!hasVpnCode) {
                   const el = document.getElementById('vpn-activation-input');
                   el?.focus();
@@ -596,8 +598,8 @@ export default function SettingsPage() {
             >
               <div className={styles.vpnCardHeader}>
                 <span className={styles.vpnCardName}>ExpressVPN</span>
-                <span className={vpnLive?.ready ? styles.vpnCardStatusReady : hasVpnCode ? styles.vpnCardStatusWarn : styles.vpnCardStatusOff}>
-                  {vpnLive?.ready ? t('vpn.statusConnected') : hasVpnCode ? (vpnLive?.sidecarRunning === false ? t('vpn.statusSidecarOffline') : t('vpn.statusCodeSaved')) : t('vpn.statusNotSetUp')}
+                <span className={vpnLive?.provider === 'expressvpn' && vpnLive.ready ? styles.vpnCardStatusReady : hasVpnCode ? styles.vpnCardStatusWarn : styles.vpnCardStatusOff}>
+                  {vpnLive?.provider === 'expressvpn' && vpnLive.ready ? t('vpn.statusConnected') : hasVpnCode ? t('vpn.statusCodeSaved') : t('vpn.statusNotSetUp')}
                 </span>
               </div>
               <span className={styles.vpnCardDesc}>{t('vpn.expressVpnDesc')}</span>
@@ -611,13 +613,15 @@ export default function SettingsPage() {
               <span className={styles.vpnCardDesc}>{t('vpn.nordVpnDesc')}</span>
             </div>
 
-            <div className={styles.vpnCardDisabled}>
+            <button type="button" className={`${styles.vpnCard} ${vpnProvider === 'mullvad' ? styles.vpnCardActive : ''}`} onClick={() => setVpnProvider('mullvad')}>
               <div className={styles.vpnCardHeader}>
-                <span className={styles.vpnCardName}>Mullvad</span>
-                <span className={styles.vpnCardStatusOff}>{t('vpn.comingSoon')}</span>
+                <span className={styles.vpnCardName}>Mullvad (Tailscale)</span>
+                <span className={vpnLive?.provider === 'mullvad' && vpnLive.ready ? styles.vpnCardStatusReady : styles.vpnCardStatusOff}>
+                  {vpnLive?.provider === 'mullvad' && vpnLive.ready ? t('vpn.ready') : t('vpn.statusNotSetUp')}
+                </span>
               </div>
               <span className={styles.vpnCardDesc}>{t('vpn.mullvadDesc')}</span>
-            </div>
+            </button>
 
             <div className={styles.vpnCardDisabled}>
               <div className={styles.vpnCardHeader}>
@@ -628,7 +632,9 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          <div className={styles.vpnActivation}>
+          <VpnPreferences provider={vpnProvider} countries={vpnCountries} onCountriesChange={setVpnCountries} onProviderChange={setVpnProvider} onStatus={setVpnLive} />
+
+          {vpnProvider !== 'mullvad' && <div className={styles.vpnActivation}>
             <label className={styles.label}>
               {t('vpn.activationCode')}
               {hasVpnCode && <span className={styles.vpnCodeSaved}> {t('vpn.codeSavedSuffix')}</span>}
@@ -713,8 +719,7 @@ export default function SettingsPage() {
               </button>
               {vpnCodeMessage && <span className={styles.message}>{vpnCodeMessage}</span>}
             </div>
-          </div>
-
+          </div>}
           <div className={styles.vpnStealthInfo}>
             <h3 className={styles.vpnStealthTitle}>{t('vpn.stealthTitle')}</h3>
             <p className={styles.toggleHint}>

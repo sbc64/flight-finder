@@ -145,7 +145,7 @@ model ExtractionConfig {
   anthropicApiKey      String?   // encrypted ANTHROPIC_API_KEY override
   openaiApiKey         String?   // encrypted OPENAI_API_KEY override
   googleApiKey         String?   // encrypted GOOGLE_AI_API_KEY override
-  vpnProvider          String?   // 'none' | 'expressvpn'
+  vpnProvider          String?   // 'none' | 'expressvpn' | 'mullvad' (via Tailscale)
   vpnCountries         String[]  @default([]) // default VPN countries (used when query has none)
   vpnActivationCode    String?   // encrypted VPN activation code
   multiUserMode        Boolean   @default(false) // self-hosted only; admin manages User table for households

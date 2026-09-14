@@ -83,6 +83,13 @@
       "saveFailed": "Failed to save"
     },
     "vpn": {
+      "ready": "Ready",
+      "provider": "VPN provider",
+      "disabled": "Disabled",
+      "countries": "Countries (comma-separated two-letter codes)",
+      "saveSettings": "Save VPN settings",
+      "savedUnavailable": "Settings saved, but the VPN is unavailable. Check the sidecar and device access.",
+      "mullvadSetup": "Enable the <link>Mullvad add-on in Tailscale</link>, start the Flight Finder Mullvad sidecar, and grant its device Mullvad access. No activation code is needed here.",
       "title": "VPN Price Comparison",
       "hint": "Test the myth: do flight prices change based on your VPN location?",
       "statusConnected": "Connected",

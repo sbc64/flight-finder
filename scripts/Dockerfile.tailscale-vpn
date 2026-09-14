@@ -1,0 +1,8 @@
+ARG TAILSCALE_IMAGE=docker.io/tailscale/tailscale:stable
+FROM ${TAILSCALE_IMAGE} AS tailscale
+FROM docker.io/library/node:22-alpine
+RUN apk add --no-cache curl
+COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
+WORKDIR /app
+COPY scripts/tailscale-vpn-bridge.mjs ./
+CMD ["node", "tailscale-vpn-bridge.mjs"]

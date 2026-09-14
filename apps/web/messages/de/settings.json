@@ -83,6 +83,13 @@
       "saveFailed": "Speichern fehlgeschlagen"
     },
     "vpn": {
+      "ready": "Bereit",
+      "provider": "VPN-Anbieter",
+      "disabled": "Deaktiviert",
+      "countries": "Länder (zweistellige Codes, durch Kommas getrennt)",
+      "saveSettings": "VPN-Einstellungen speichern",
+      "savedUnavailable": "Einstellungen gespeichert, aber das VPN ist nicht verfügbar. Prüfe den Container und den Gerätezugriff.",
+      "mullvadSetup": "Aktiviere das <link>Mullvad-Add-on in Tailscale</link>, starte den Mullvad-Container von Flight Finder und gewähre seinem Gerät Mullvad-Zugriff. Hier ist kein Aktivierungscode nötig.",
       "title": "VPN-Preisvergleich",
       "hint": "Teste den Mythos: Ändern sich Flugpreise je nach VPN-Standort?",
       "statusConnected": "Verbunden",

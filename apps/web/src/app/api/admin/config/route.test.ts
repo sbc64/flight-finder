@@ -43,6 +43,19 @@ function patchRequest(body: Record<string, unknown>): NextRequest {
   });
 }
 
+describe('VPN provider configuration', () => {
+  beforeEach(() => { vi.clearAllMocks(); mockUpsert.mockResolvedValue({ id: 'singleton', vpnProvider: 'mullvad' }); });
+  it('saves Mullvad without an activation code', async () => {
+    const response = await PATCH(patchRequest({ vpnProvider: 'mullvad', vpnCountries: ['DE', 'US'] }));
+    expect(response.status).toBe(200);
+    expect(mockUpsert).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ vpnProvider: 'mullvad', vpnCountries: ['DE', 'US'] }) }));
+  });
+  it('rejects unknown VPN providers', async () => {
+    expect((await PATCH(patchRequest({ vpnProvider: 'unknown' }))).status).toBe(400);
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+});
+
 describe('PATCH /api/admin/config — extractTimeoutSeconds (issue #86)', () => {
   beforeEach(() => {
     vi.clearAllMocks();

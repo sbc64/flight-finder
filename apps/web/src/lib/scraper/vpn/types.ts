@@ -1,4 +1,4 @@
-export type VpnProviderType = 'none' | 'expressvpn';
+export type VpnProviderType = 'none' | 'expressvpn' | 'mullvad';
 
 export interface VpnStatus {
   connected: boolean;

@@ -298,6 +298,20 @@ Content-Type: application/json
 
 ### Admin endpoints
 
+#### VPN configuration
+
+`PATCH /api/admin/config` accepts `vpnProvider: "mullvad"` for Mullvad through
+Tailscale, alongside `"expressvpn"`, `"none"`, and `null`. Set `vpnCountries`
+to an array of uppercase two-letter country codes, for example `["DE", "US"]`.
+Mullvad enrollment happens in the dedicated Tailscale sidecar; do not send a
+Tailscale auth key or Mullvad account number as `vpnActivationCode`.
+
+`GET /api/vpn/status` returns `provider`, `configured`, `sidecarRunning`, and
+`ready`. For Mullvad, readiness requires a running userspace Tailscale daemon
+with available Mullvad exits. It does not establish a VPN connection or verify
+the public exit IP. Each comparison pass verifies egress when connecting.
+Readiness never authorizes clearing a travel recovery incident.
+
 #### Shared travel recovery
 
 `GET /api/admin/travel` returns the authenticated `actorScope` and shared worker admission state: `quarantinedAt`,

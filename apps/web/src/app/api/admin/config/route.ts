@@ -225,7 +225,7 @@ export async function PATCH(request: NextRequest) {
     data.defaultCountry = body.defaultCountry;
   }
   if (body.vpnProvider !== undefined) {
-    const validProviders = ['none', 'expressvpn'];
+    const validProviders = ['none', 'expressvpn', 'mullvad'];
     if (body.vpnProvider !== null && !validProviders.includes(body.vpnProvider)) {
       return apiError(`vpnProvider must be one of: ${validProviders.join(', ')}`, 400);
     }

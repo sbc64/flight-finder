@@ -1,10 +1,15 @@
-# Use with docker-compose.prod.yml. Requires the Tailscale Mullvad add-on.
+# Requires the Tailscale Mullvad add-on and permission for this dedicated device.
 # Supply TS_AUTHKEY through the caller's environment for first enrollment.
-# No host ports, TUN device, NET_ADMIN, or host network changes are needed.
+# No host ports, TUN device, NET_ADMIN or host network changes.
 services:
   tailscale:
-    image: ${TAILSCALE_IMAGE:-docker.io/tailscale/tailscale:stable}
+    image: ${TAILSCALE_IMAGE:-docker.io/tailscale/tailscale:v1.102.5}
     restart: unless-stopped
+    logging: &vpn-logs
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     environment:
       TS_AUTHKEY: ${TS_AUTHKEY:-}
       TS_AUTH_ONCE: "true"
@@ -20,10 +25,11 @@ services:
   tailscale-vpn:
     build:
       context: .
-      dockerfile: scripts/Dockerfile.tailscale-vpn
+      dockerfile: scripts/vpn/Dockerfile.tailscale-vpn
       args:
-        TAILSCALE_IMAGE: ${TAILSCALE_IMAGE:-docker.io/tailscale/tailscale:stable}
+        TAILSCALE_IMAGE: ${TAILSCALE_IMAGE:-docker.io/tailscale/tailscale:v1.102.5}
     restart: unless-stopped
+    logging: *vpn-logs
     init: true
     depends_on:
       tailscale:

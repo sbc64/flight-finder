@@ -1,19 +1,40 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { createStateBoundary } from '@/test/state-fixture';
+
+const persistence = vi.hoisted(() => ({ state: null as ReturnType<typeof createStateBoundary> | null, config: null as Record<string, unknown> | null }));
+vi.mock('@/lib/sidedoor/access/store', async () => {
+  const { createStateBoundary } = await import('@/test/state-fixture');
+  persistence.state = createStateBoundary();
+  return { sharedStateStore: persistence.state.store };
+});
+beforeEach(async () => {
+  persistence.state!.reset();
+  persistence.config = null;
+  const { initializeProviderCredentials, providerVault } = await import('@/lib/sidedoor/providers/provider-credentials');
+  await initializeProviderCredentials();
+  const { prisma } = await import('@/lib/prisma');
+  await providerVault(prisma).vault.configure('anthropic', { apiKey: 'test-key' });
+});
 
 const { mockExtract } = vi.hoisted(() => ({
   mockExtract: vi.fn(),
 }));
 
-vi.mock('@/lib/prisma', () => ({
-  prisma: {
+vi.mock('@/lib/prisma', () => {
+  const database = {
     extractionConfig: {
       findFirst: vi.fn().mockResolvedValue({
         provider: 'anthropic',
         model: 'claude-haiku-4-5-20251001',
       }),
+      async findUnique() {
+        return persistence.config;
+      },
+      async update({ data }: { data: Record<string, unknown> }) { persistence.config = { ...persistence.config, ...data }; return persistence.config; },
     },
-  },
-}));
+  };
+  return { prisma: { ...database, $transaction: async (operation: (value: typeof database) => Promise<unknown>) => operation(database) } };
+});
 
 // Keep the real ai-registry (so resolveApiKey is exercised end to end), but
 // swap the anthropic provider's extract fn for a spy.
@@ -24,7 +45,6 @@ vi.mock('./ai-registry', async (importOriginal) => {
     EXTRACTION_PROVIDERS: {
       anthropic: {
         displayName: 'Anthropic',
-        envKey: 'ANTHROPIC_API_KEY',
         models: [],
         extract: mockExtract,
       },
@@ -33,8 +53,6 @@ vi.mock('./ai-registry', async (importOriginal) => {
     LOCAL_PROVIDERS: new Set(),
   };
 });
-
-process.env.ANTHROPIC_API_KEY = 'test-key';
 
 import { extractPrices, sanitizeScrapedHtml, coercePrice, coerceStops, extractJsonArray, readField, type QueryFilters } from './extract-prices';
 
@@ -73,6 +91,16 @@ describe('extractPrices', () => {
     mockExtract.mockReset();
   });
 
+  it.each([
+    ['[]', 'empty_extraction'],
+    ['No structured answer', 'no_json_in_response'],
+    ['[{"price": invalid}]', 'json_parse_error'],
+  ])('reports %s explicitly even when page text resembles a fare', async (content, failureReason) => {
+    mockExtract.mockResolvedValue({ content, usage: { inputTokens: 12, outputTokens: 8 } });
+    const result = await extractPrices('Flights from JFK to LAX\nDelta\n10:25 AM\n5 hr 30 min\nNonstop\n€623\nEUR 623\nEUR 700', 'https://www.google.com/travel/flights', '2026-06-15');
+    expect(result).toEqual({ prices: [], usage: { inputTokens: 12, outputTokens: 8 }, failureReason });
+  });
+
   it('returns page_not_loaded when resultsFound is false', async () => {
     const result = await extractPrices(
       '<html>loading...</html>',
@@ -104,6 +132,22 @@ describe('extractPrices', () => {
     expect(result.prices).toHaveLength(2);
     expect(result.prices[0]!.airline).toBe('Delta');
     expect(result.failureReason).toBeUndefined();
+  });
+
+  it('enforces explicit criteria when the provider returns incompatible fares', async () => {
+    const base = { travelDate: '2026-06-15', price: 300, currency: 'USD', airline: 'Delta', stops: 0, duration: '2h', departureTime: '09:00' };
+    mockExtract.mockResolvedValue({ content: JSON.stringify([
+      base, { ...base, departureTime: '19:00' }, { ...base, departureTime: null },
+      { ...base, price: 501 }, { ...base, stops: 1 }, { ...base, airline: 'United' }, { ...base, duration: '5h' },
+    ]), usage: { inputTokens: 1, outputTokens: 1 } });
+    const criteria = { maxPrice: 500, maxStops: 0, maxDurationHours: 4, preferredAirlines: ['Delta'], timePreference: 'morning', cabinClass: 'economy' };
+    const strict = await extractPrices('page', 'https://flights.google.com', '2026-06-15', { ...criteria, strictDepartureTime: true });
+    expect(strict.prices).toHaveLength(1);
+    expect(strict.prices[0]).toMatchObject(base);
+    const soft = await extractPrices('page', 'https://flights.google.com', '2026-06-15', criteria);
+    expect(soft.prices.map((flight) => flight.departureTime)).toEqual(['09:00', '19:00', null]);
+    const empty = await extractPrices('page', 'https://flights.google.com', '2026-06-15', { ...criteria, timePreference: 'redeye', strictDepartureTime: true });
+    expect(empty).toMatchObject({ prices: [], failureReason: 'all_filtered_out' });
   });
 
   it('captures layovers, tolerating the shapes models drift into (issue #190)', async () => {
@@ -375,55 +419,44 @@ describe('extractPrices', () => {
     expect(result.prices[1]!.flightNumber).toBe('DL 901');
   });
 
-  it('throws when api key is missing', async () => {
-    const origKey = process.env.ANTHROPIC_API_KEY;
-    delete process.env.ANTHROPIC_API_KEY;
-
-    try {
-      await expect(
-        extractPrices('content', 'https://example.com', '2026-06-15')
-      ).rejects.toThrow('Missing API key');
-    } finally {
-      process.env.ANTHROPIC_API_KEY = origKey;
-    }
+  it('throws when the saved credential is missing', async () => {
+    const { prisma } = await import('@/lib/prisma');
+    const { providerVault } = await import('@/lib/sidedoor/providers/provider-credentials');
+    await providerVault(prisma).vault.remove('anthropic');
+    await expect(
+      extractPrices('content', 'https://example.com', '2026-06-15')
+    ).rejects.toThrow('Missing saved credential for Anthropic');
   });
 
-  it('passes the DB-stored key to the provider, preferring it over the env var (#149)', async () => {
+  it('passes the saved key to the provider', async () => {
     const { prisma } = await import('@/lib/prisma');
-    const { encryptSecret } = await import('@/lib/secret-crypto');
+    const { providerVault } = await import('@/lib/sidedoor/providers/provider-credentials');
+    await providerVault(prisma).vault.configure('anthropic', { apiKey: 'stored-anthropic-key', compatibleApiKey: 'stored-anthropic-key', baseUrl: 'https://api.anthropic.com' });
     vi.mocked(prisma.extractionConfig.findFirst).mockResolvedValueOnce({
       provider: 'anthropic',
       model: 'claude-haiku-4-5-20251001',
-      anthropicApiKey: encryptSecret('stored-anthropic-key'),
     } as never);
     mockExtract.mockResolvedValue({ content: '[]', usage: { inputTokens: 1, outputTokens: 1 } });
 
     await extractPrices('page', 'https://flights.google.com', '2026-06-15');
 
-    // process.env.ANTHROPIC_API_KEY is 'test-key'; the stored key must win.
     expect(mockExtract.mock.calls[0]![0]).toBe('stored-anthropic-key');
   });
 
-  it('does not throw "Missing API key" when only a DB-stored key is present (#149)', async () => {
+  it('uses a saved key without deployment credential configuration', async () => {
     const { prisma } = await import('@/lib/prisma');
-    const { encryptSecret } = await import('@/lib/secret-crypto');
-    const origKey = process.env.ANTHROPIC_API_KEY;
-    delete process.env.ANTHROPIC_API_KEY;
+    const { providerVault } = await import('@/lib/sidedoor/providers/provider-credentials');
+    await providerVault(prisma).vault.configure('anthropic', { apiKey: 'stored-only-key', compatibleApiKey: 'stored-only-key', baseUrl: 'https://api.anthropic.com' });
     vi.mocked(prisma.extractionConfig.findFirst).mockResolvedValueOnce({
       provider: 'anthropic',
       model: 'claude-haiku-4-5-20251001',
-      anthropicApiKey: encryptSecret('stored-only-key'),
     } as never);
     mockExtract.mockResolvedValue({ content: '[]', usage: { inputTokens: 0, outputTokens: 0 } });
 
-    try {
-      await expect(
-        extractPrices('content', 'https://example.com', '2026-06-15')
-      ).resolves.toBeDefined();
-      expect(mockExtract.mock.calls[0]![0]).toBe('stored-only-key');
-    } finally {
-      process.env.ANTHROPIC_API_KEY = origKey;
-    }
+    await expect(
+      extractPrices('content', 'https://example.com', '2026-06-15')
+    ).resolves.toBeDefined();
+    expect(mockExtract.mock.calls[0]![0]).toBe('stored-only-key');
   });
 
   it('uses the pre-resolved override apiKey on the preview path (#149)', async () => {

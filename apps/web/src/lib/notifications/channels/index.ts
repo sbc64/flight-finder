@@ -4,6 +4,8 @@ import { sendTelegram } from './telegram';
 import { sendEmail } from './email';
 import { sendNtfy } from './ntfy';
 import { sendWebhook } from './webhook';
+import { sendPushover } from './pushover/send';
+import { sendWhatsApp } from './whatsapp/send';
 import type { NotificationTransportOptions } from './transport';
 
 /**
@@ -35,6 +37,10 @@ export async function sendToChannel(channel: SendChannel, message: ChannelMessag
       return sendNtfy(decryptChannelConfig('ntfy', channel.config), message, { ...options, trusted });
     case 'webhook':
       return sendWebhook(decryptChannelConfig('webhook', channel.config), message, { ...options, trusted });
+    case 'pushover':
+      return sendPushover(decryptChannelConfig('pushover', channel.config), message, options);
+    case 'whatsapp':
+      return sendWhatsApp(decryptChannelConfig('whatsapp', channel.config), message, { ...options, trusted });
     default:
       throw new Error(`Unknown channel type: ${channel.type as string}`);
   }
@@ -42,15 +48,9 @@ export async function sendToChannel(channel: SendChannel, message: ChannelMessag
 
 export * from './types';
 export {
-  CHANNEL_TYPES,
-  SECRET_FIELDS,
   isChannelType,
-  validateChannelConfig,
-  encryptChannelConfig,
-  decryptChannelConfig,
   prepareStoredConfig,
   mergeStoredConfig,
   redactChannelConfig,
   assertPublicUrl,
-  assertPublicHost,
 } from './config';

@@ -34,6 +34,23 @@ function bad(msg, detail) { fail++; console.log('\x1b[31mFAIL\x1b[0m ' + msg + '
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext();
 
+if (process.env.BROWSER_SMOKE_OWNER && process.env.BROWSER_SMOKE_PASSWORD) {
+  const response = await context.request.post(BASE + '/api/access/household', {
+    headers: { Origin: BASE },
+    data: { password: process.env.BROWSER_SMOKE_PASSWORD },
+  });
+  if (!response.ok()) throw new Error('Browser smoke household entry failed: ' + response.status());
+  const cookie = response.headers()['set-cookie'];
+  const token = cookie?.match(/(?:^|[,;]\s*)ft-session=([^;]+)/)?.[1];
+  if (!token) throw new Error('Browser smoke household entry did not issue a session');
+  await context.addCookies([{ name: 'ft-session', value: token, url: BASE, httpOnly: true, sameSite: 'Lax' }]);
+  const selected = await context.request.post(BASE + '/api/auth/login', {
+    headers: { Origin: BASE },
+    data: { username: process.env.BROWSER_SMOKE_OWNER },
+  });
+  if (!selected.ok()) throw new Error('Browser smoke Admin selection failed: ' + selected.status());
+}
+
 try {
   // ── Test 1: Landing page loads with search bar ──────────────
   {
@@ -47,9 +64,8 @@ try {
       bad('Landing page title', 'got: ' + title);
     }
 
-    // A fresh install (no admin password set) redirects to the setup wizard;
-    // a configured instance shows the search bar; a gated host shows an invite
-    // input. All three are valid. Each detector resolves to its label on a
+    // A protected instance opens the access gate. An admitted visitor reaches
+    // the setup wizard, profile picker, or search. Each detector resolves on a
     // match and never settles on a miss (so a losing branch can't reject the
     // race), with a hard timeout as the only failure path.
     const detect = (p, label) => p.then(() => label).catch(() => new Promise(() => {}));
@@ -61,11 +77,7 @@ try {
       ),
       detect(page.waitForURL('**/setup', { timeout: 25000 }), 'setup'),
       detect(page.waitForURL('**/login**', { timeout: 25000 }), 'login'),
-      detect(
-        page.locator('input[placeholder*="invite"]')
-          .first().waitFor({ state: 'visible', timeout: 25000 }),
-        'invite',
-      ),
+      detect(page.waitForURL('**/access**', { timeout: 25000 }), 'access'),
       new Promise(resolve => setTimeout(() => resolve('timeout'), 20000)),
     ]);
 
@@ -75,10 +87,10 @@ try {
       ok('Setup wizard shown (first-run, no admin password set)');
     } else if (result === 'login') {
       ok('Login picker shown (multi user mode)');
-    } else if (result === 'invite') {
-      ok('Invite code input visible (gated mode)');
+    } else if (result === 'access') {
+      ok('Shared-password access gate shown');
     } else {
-      bad('Landing page', 'no search bar, setup wizard, login, nor invite input after 20s');
+      bad('Landing page', 'no search bar, setup wizard, profile picker, or access gate after 20s');
     }
 
     await page.close();
@@ -125,22 +137,17 @@ try {
     await page.close();
   }
 
-  // ── Test 3: Admin login page or redirect ───────────────────────
+  // ── Test 3: Shared account security surface ────────────────────
   {
     const page = await context.newPage();
-    const response = await page.goto(BASE + '/admin/login', { waitUntil: 'networkidle', timeout: 30000 });
-
-    const url = page.url();
-    const passwordInput = page.locator('input[type="password"]');
-    if (await passwordInput.isVisible({ timeout: 5000 }).catch(() => false)) {
-      ok('Admin login page has password input');
-    } else if (url.includes('/admin') && response && response.ok()) {
-      // Self-hosted mode may skip login and redirect to dashboard
-      ok('Admin page loaded (self-hosted mode, login skipped)');
-    } else if (response && (response.status() === 307 || response.status() === 302)) {
-      ok('Admin login redirects (expected in self-hosted mode)');
+    const response = await page.goto(BASE + '/access/security', { waitUntil: 'networkidle', timeout: 30000 });
+    const heading = page.getByRole('heading', { name: 'App access', exact: true });
+    const passkeys = page.getByRole('heading', { name: 'Passkeys', exact: true });
+    if (response?.ok() && await heading.isVisible({ timeout: 5000 }).catch(() => false) &&
+        await passkeys.isVisible({ timeout: 5000 }).catch(() => false)) {
+      ok('Account security page exposes passkey management');
     } else {
-      bad('Admin login page', 'unexpected state: url=' + url + ' status=' + (response?.status() ?? 'null'));
+      bad('Account security page', 'missing account security or passkey controls');
     }
 
     await page.close();

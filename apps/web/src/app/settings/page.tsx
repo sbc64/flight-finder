@@ -1,22 +1,28 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import type { ProviderFieldsPatch, ProviderFieldStatus } from 'thesidedoor/react';
+import { ProviderCredentialFields } from '@/components/ProviderCredentialFields/ProviderCredentialFields';
+import { InstanceVerification } from '@/components/ProviderCredentialFields/InstanceVerification';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useTranslations, useLocale } from 'next-intl';
 import { LOCALES, LOCALE_LABELS, LOCALE_COOKIE, isLocale } from '@/i18n/locales';
-import { AvatarPicker } from '@/components/AvatarPicker/AvatarPicker';
 import { ThemePicker } from '@/components/ThemePicker/ThemePicker';
 import { ReachGuide } from '@/components/ReachGuide/ReachGuide';
 import { HotelMapAdmin } from '@/components/hotels/HotelMapAdmin';
-import { VpnPreferences, type VpnLiveStatus } from '@/components/VpnPreferences/VpnPreferences';
+import { VpnPreferences, type VpnReadiness } from '@/components/vpn/VpnPreferences';
 import { PROVIDER_METADATA, LOCAL_PROVIDERS, CLI_PROVIDERS } from '@/lib/scraper/provider-metadata';
 import { isThemeId, DEFAULT_THEME, type ThemeId } from '@/lib/theme';
 import styles from './page.module.css';
 import { CliModelPicker } from '@/components/CliModelPicker/CliModelPicker';
 import { orderedProviders, type ReasoningSelection } from '@/lib/scraper/cli-model-types';
+import type { ApiResponse } from '@/lib/api-response';
 
 interface Config {
+  updatedAt: string;
+  providerRevision: number;
+  providerCredentials: Array<{ provider: string; fields: ProviderFieldStatus[]; error?: string }>;
   provider: string;
   model: string;
   enabled: boolean;
@@ -45,7 +51,9 @@ export default function SettingsPage() {
   const [customModel, setCustomModel] = useState('');
   const [reasoning, setReasoning] = useState<ReasoningSelection>(null);
   const [scrapeInterval, setScrapeInterval] = useState(3);
-  const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const [credentialFields, setCredentialFields] = useState<ProviderFieldsPatch>({});
+  const [resetCredentials, setResetCredentials] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [publicBaseUrl, setPublicBaseUrl] = useState('');
   const [reachSaving, setReachSaving] = useState(false);
   const [reachMessage, setReachMessage] = useState('');
@@ -56,13 +64,12 @@ export default function SettingsPage() {
   const [vpnCountries, setVpnCountries] = useState<string[]>([]);
   const [vpnActivationCode, setVpnActivationCode] = useState('');
   const [vpnCodeSaving, setVpnCodeSaving] = useState(false);
+  const [vpnPreferencesSaving, setVpnPreferencesSaving] = useState(false);
   const [vpnCodeMessage, setVpnCodeMessage] = useState('');
   const [hasVpnCode, setHasVpnCode] = useState(false);
-  const [vpnLive, setVpnLive] = useState<VpnLiveStatus | null>(null);
+  const [vpnLive, setVpnLive] = useState<VpnReadiness | null>(null);
   const [detectedProviders, setDetectedProviders] = useState<string[]>([]);
   const [configuringProvider, setConfiguringProvider] = useState<string | null>(null);
-  const [providerKeyInput, setProviderKeyInput] = useState('');
-  const [providerKeySaving, setProviderKeySaving] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
   const [theme, setTheme] = useState<ThemeId>(DEFAULT_THEME);
@@ -109,7 +116,7 @@ export default function SettingsPage() {
   useEffect(() => {
     fetch('/api/admin/providers')
       .then((r) => r.json())
-      .then((d) => { if (d.ok) setDetectedProviders(Object.entries(d.data as Record<string, { status: string }>).filter(([, value]) => value.status === 'ready').map(([key]) => key)); })
+      .then((d) => { if (d.ok) setDetectedProviders(Object.entries(d.data as Record<string, { status: string }>).filter(([, value]) => ['ready', 'configured'].includes(value.status)).map(([key]) => key)); })
       .catch(() => {});
 
     fetch('/api/vpn/status')
@@ -125,7 +132,6 @@ export default function SettingsPage() {
           setProvider(d.data.provider);
           setReasoning(d.data.reasoningEffort ?? null);
           setScrapeInterval(d.data.scrapeInterval);
-          setCustomBaseUrl(d.data.customBaseUrl || '');
           setPublicBaseUrl(d.data.publicBaseUrl || '');
           setTheme(isThemeId(d.data.theme) ? d.data.theme : DEFAULT_THEME);
           setDefaultCurrency(d.data.defaultCurrency || '');
@@ -164,7 +170,8 @@ export default function SettingsPage() {
     setProvider(newProvider);
     setReasoning(null);
     setCustomModel('');
-    setCustomBaseUrl(PROVIDER_METADATA[newProvider]?.defaultBaseUrl ?? '');
+    setCredentialFields({});
+    setResetCredentials(false);
     const newModels = PROVIDER_METADATA[newProvider]?.models ?? [];
     if (newModels.length > 0) {
       setModel(newModels[0]!.id);
@@ -175,44 +182,56 @@ export default function SettingsPage() {
   };
 
   const effectiveModel = customModel.trim() || model || (localModels.length > 0 ? localModels[0]!.id : '');
+  const configBusy = saving || verifying || vpnCodeSaving || vpnPreferencesSaving;
+
+  async function patchPreferences(fields: Record<string, unknown>): Promise<ApiResponse<Config>> {
+    if (configBusy) throw Error(t('extraction.saveFailed'));
+    setSaving(true);
+    try {
+      const response = await fetch('/api/admin/config', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...fields, expectedUpdatedAt: config?.updatedAt, expectedRevision: config?.providerRevision }),
+      });
+      const result = await response.json() as ApiResponse<Config>;
+      if (response.ok && result.ok) setConfig(result.data);
+      return result;
+    } finally { setSaving(false); }
+  }
 
   const handleSave = async () => {
+    if (saving || verifying || vpnCodeSaving || vpnPreferencesSaving) return;
     if (!effectiveModel) {
       setMessage(t('extraction.enterModelId'));
       return;
     }
-    setSaving(true);
     setMessage('');
 
-    const res = await fetch('/api/admin/config', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    try {
+      const data = await patchPreferences({
         provider,
         model: effectiveModel,
         reasoningEffort: reasoning,
         scrapeIntervalHours: scrapeInterval,
-        customBaseUrl: customBaseUrl.trim() || null,
+        credentials: credentialFields,
+        resetCredentials,
+        expectedUpdatedAt: config?.updatedAt,
+        expectedRevision: config?.providerRevision,
         theme,
         defaultCurrency: defaultCurrency.trim().toUpperCase() || null,
         defaultCountry: defaultCountry.trim().toUpperCase() || null,
         defaultSearchMethod,
         vpnProvider: vpnProvider === 'none' ? null : vpnProvider,
         vpnCountries,
-      }),
-    });
-
-    const data = await res.json();
-    if (data.ok) {
-      setConfig(data.data);
-      setMessage(t('extraction.saved'));
-      if (LOCAL_PROVIDERS.has(provider)) {
-        fetchLocalModels(provider);
+      });
+      if (data.ok) {
+        setCredentialFields({});
+        setResetCredentials(false);
+        setMessage(t('extraction.saved'));
+        if (LOCAL_PROVIDERS.has(provider)) fetchLocalModels(provider);
+      } else {
+        setMessage(data.error || t('extraction.saveFailed'));
       }
-    } else {
-      setMessage(data.error || t('extraction.saveFailed'));
-    }
-    setSaving(false);
+    } catch (error) { setMessage(error instanceof Error ? error.message : t('extraction.saveFailed')); }
   };
 
   if (!config) return null;
@@ -238,17 +257,12 @@ export default function SettingsPage() {
           <ThemePicker
             value={theme}
             onSelect={async (id) => {
+              if (saving || verifying || vpnCodeSaving || vpnPreferencesSaving) return;
               setTheme(id);
               setThemeMessage(t('appearance.saving'));
               try {
-                const res = await fetch('/api/admin/config', {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ theme: id }),
-                });
-                const data = await res.json();
+                const data = await patchPreferences({ theme: id });
                 setThemeMessage(data.ok ? t('appearance.saved') : (data.error || t('appearance.saveThemeFailed')));
-                if (data.ok) setConfig(data.data);
               } catch {
                 setThemeMessage(t('appearance.saveThemeFailed'));
               }
@@ -298,17 +312,12 @@ export default function SettingsPage() {
               <button
                 type="button"
                 className={styles.button}
-                disabled={reachSaving}
+                disabled={reachSaving || configBusy}
                 onClick={async () => {
                   setReachSaving(true);
                   setReachMessage('');
                   try {
-                    const res = await fetch('/api/admin/config', {
-                      method: 'PATCH',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ publicBaseUrl: publicBaseUrl.trim() || null }),
-                    });
-                    const data = await res.json();
+                    const data = await patchPreferences({ publicBaseUrl: publicBaseUrl.trim() || null });
                     setReachMessage(data.ok ? t('reach.saved') : (data.error || t('reach.saveFailed')));
                   } catch {
                     setReachMessage(t('reach.saveFailed'));
@@ -341,12 +350,11 @@ export default function SettingsPage() {
                       type="button"
                       className={`${styles.providerCard} ${provider === key ? styles.providerCardSelected : ''} ${!detected && !isLocal ? styles.providerCardUnavailable : ''}`}
                       onClick={() => {
-                        if (detected || isLocal) {
-                          handleProviderChange(key);
+                        handleProviderChange(key);
+                        if (detected || !isCli) {
                           setConfiguringProvider(null);
                         } else {
                           setConfiguringProvider(configuringProvider === key ? null : key);
-                          setProviderKeyInput('');
                         }
                       }}
                     >
@@ -359,72 +367,11 @@ export default function SettingsPage() {
                     </button>
                     {configuringProvider === key && !detected && (
                       <div className={styles.providerConfigure}>
-                        {isCli && key === 'claude-code' ? (
-                          <>
-                            <p className={styles.providerConfigHint}>
-                              {t.rich('extraction.claudeCodeHint', { code: (chunks) => <code>{chunks}</code> })}
-                            </p>
-                            <div className={styles.providerConfigRow}>
-                              <input
-                                type="password"
-                                className={styles.input}
-                                placeholder={t('extraction.pasteSetupToken')}
-                                value={providerKeyInput}
-                                onChange={(e) => setProviderKeyInput(e.target.value)}
-                                autoFocus
-                              />
-                              <button
-                                className={styles.saveButton}
-                                disabled={providerKeySaving || !providerKeyInput}
-                                onClick={async () => {
-                                  setProviderKeySaving(true);
-                                  // TODO: save Claude Code setup token to container
-                                  // For now, show instructions
-                                  setProviderKeySaving(false);
-                                  setMessage(t('extraction.addTokenEnvHint'));
-                                  setConfiguringProvider(null);
-                                }}
-                              >
-                                {t('extraction.save')}
-                              </button>
-                            </div>
-                          </>
-                        ) : isCli && key === 'codex' ? (
-                          <>
-                            <p className={styles.providerConfigHint}>
-                              {t.rich('extraction.codexHint', { code: (chunks) => <code>{chunks}</code> })}
-                            </p>
-                          </>
-                        ) : (
-                          <>
-                            <p className={styles.providerConfigHint}>
-                              {t('extraction.pasteApiKey', { name: p.displayName })}
-                            </p>
-                            <div className={styles.providerConfigRow}>
-                              <input
-                                type="password"
-                                className={styles.input}
-                                placeholder={`${p.envKey}`}
-                                value={providerKeyInput}
-                                onChange={(e) => setProviderKeyInput(e.target.value)}
-                                autoFocus
-                              />
-                              <button
-                                className={styles.saveButton}
-                                disabled={providerKeySaving || !providerKeyInput}
-                                onClick={async () => {
-                                  setProviderKeySaving(true);
-                                  setMessage(t('extraction.addKeyEnvHint', { envKey: p.envKey ?? '', keyPrefix: providerKeyInput.slice(0, 8) }));
-                                  setProviderKeySaving(false);
-                                  setConfiguringProvider(null);
-                                  setProviderKeyInput('');
-                                }}
-                              >
-                                {t('extraction.save')}
-                              </button>
-                            </div>
-                          </>
-                        )}
+                        <p className={styles.providerConfigHint}>
+                          {key === 'claude-code'
+                            ? t.rich('extraction.claudeCodeHint', { code: chunks => <code>{chunks}</code> })
+                            : t.rich('extraction.codexHint', { code: chunks => <code>{chunks}</code> })}
+                        </p>
                       </div>
                     )}
                   </div>
@@ -481,23 +428,11 @@ export default function SettingsPage() {
             )}
           </div>}
 
-          {providerConfig?.allowCustomBaseUrl && (
-            <div className={styles.field}>
-              <label className={styles.label}>{t('extraction.apiBaseUrl')}</label>
-              <input
-                type="url"
-                className={styles.input}
-                placeholder={providerConfig.defaultBaseUrl || 'https://...'}
-                value={customBaseUrl}
-                onChange={(e) => setCustomBaseUrl(e.target.value)}
-              />
-              <span className={styles.toggleHint}>
-                {providerConfig.defaultBaseUrl
-                  ? t('extraction.defaultBaseUrl', { url: providerConfig.defaultBaseUrl })
-                  : t('extraction.leaveEmptyForDefault')}
-              </span>
-            </div>
-          )}
+          <ProviderCredentialFields provider={provider} fields={config?.providerCredentials?.find(item => item.provider === provider)?.fields}
+            error={Boolean(config?.providerCredentials?.find(item => item.provider === provider)?.error)}
+            patch={credentialFields} onChange={setCredentialFields} disabled={saving}
+            reset={resetCredentials} onResetChange={setResetCredentials} />
+          <InstanceVerification disabled={saving} onBusyChange={setVerifying} />
 
           <div className={styles.field}>
             <label className={styles.label}>{t('extraction.scrapeInterval')}</label>
@@ -571,7 +506,7 @@ export default function SettingsPage() {
           </div>
 
           <div className={styles.actions}>
-            <button className={styles.saveButton} onClick={handleSave} disabled={saving}>
+            <button className={styles.saveButton} onClick={handleSave} disabled={saving || verifying || vpnCodeSaving || vpnPreferencesSaving}>
               {saving ? t('extraction.saving') : t('extraction.save')}
             </button>
             {message && <span className={styles.message}>{message}</span>}
@@ -584,12 +519,16 @@ export default function SettingsPage() {
             {t('vpn.hint')}
           </p>
 
+          <VpnPreferences provider={vpnProvider} countries={vpnCountries} revision={config}
+            onProviderChange={setVpnProvider} onCountriesChange={setVpnCountries} status={vpnLive} onStatus={setVpnLive}
+            disabled={saving || vpnCodeSaving || verifying} onBusyChange={setVpnPreferencesSaving}
+            onSaved={saved => { setConfig(current => current ? { ...current, ...saved } : current); setVpnProvider(saved.vpnProvider || 'none'); setVpnCountries(saved.vpnCountries); }} />
+
           <div className={styles.vpnProviderGrid}>
             <button
               type="button"
               className={`${styles.vpnCard} ${vpnProvider === 'expressvpn' && hasVpnCode ? styles.vpnCardActive : ''}`}
               onClick={() => {
-                setVpnProvider('expressvpn');
                 if (!hasVpnCode) {
                   const el = document.getElementById('vpn-activation-input');
                   el?.focus();
@@ -599,7 +538,7 @@ export default function SettingsPage() {
               <div className={styles.vpnCardHeader}>
                 <span className={styles.vpnCardName}>ExpressVPN</span>
                 <span className={vpnLive?.provider === 'expressvpn' && vpnLive.ready ? styles.vpnCardStatusReady : hasVpnCode ? styles.vpnCardStatusWarn : styles.vpnCardStatusOff}>
-                  {vpnLive?.provider === 'expressvpn' && vpnLive.ready ? t('vpn.statusConnected') : hasVpnCode ? t('vpn.statusCodeSaved') : t('vpn.statusNotSetUp')}
+                  {vpnLive?.provider === 'expressvpn' && vpnLive.ready ? t('vpn.statusConnected') : hasVpnCode ? (vpnLive?.provider === 'expressvpn' && vpnLive.sidecarRunning === false ? t('vpn.statusSidecarOffline') : t('vpn.statusCodeSaved')) : t('vpn.statusNotSetUp')}
                 </span>
               </div>
               <span className={styles.vpnCardDesc}>{t('vpn.expressVpnDesc')}</span>
@@ -613,12 +552,10 @@ export default function SettingsPage() {
               <span className={styles.vpnCardDesc}>{t('vpn.nordVpnDesc')}</span>
             </div>
 
-            <button type="button" className={`${styles.vpnCard} ${vpnProvider === 'mullvad' ? styles.vpnCardActive : ''}`} onClick={() => setVpnProvider('mullvad')}>
+            <button type="button" className={`${styles.vpnCard} ${vpnProvider === 'mullvad' ? styles.vpnCardActive : ''}`} disabled={configBusy} onClick={() => setVpnProvider('mullvad')}>
               <div className={styles.vpnCardHeader}>
-                <span className={styles.vpnCardName}>Mullvad (Tailscale)</span>
-                <span className={vpnLive?.provider === 'mullvad' && vpnLive.ready ? styles.vpnCardStatusReady : styles.vpnCardStatusOff}>
-                  {vpnLive?.provider === 'mullvad' && vpnLive.ready ? t('vpn.ready') : t('vpn.statusNotSetUp')}
-                </span>
+                <span className={styles.vpnCardName}>Mullvad</span>
+                <span className={vpnLive?.provider === 'mullvad' && vpnLive.ready ? styles.vpnCardStatusReady : styles.vpnCardStatusOff}>{vpnLive?.provider === 'mullvad' && vpnLive.ready ? t('vpn.statusReady') : t('vpn.statusNotSetUp')}</span>
               </div>
               <span className={styles.vpnCardDesc}>{t('vpn.mullvadDesc')}</span>
             </button>
@@ -632,9 +569,7 @@ export default function SettingsPage() {
             </div>
           </div>
 
-          <VpnPreferences provider={vpnProvider} countries={vpnCountries} onCountriesChange={setVpnCountries} onProviderChange={setVpnProvider} onStatus={setVpnLive} />
-
-          {vpnProvider !== 'mullvad' && <div className={styles.vpnActivation}>
+          <div className={styles.vpnActivation}>
             <label className={styles.label}>
               {t('vpn.activationCode')}
               {hasVpnCode && <span className={styles.vpnCodeSaved}> {t('vpn.codeSavedSuffix')}</span>}
@@ -688,38 +623,46 @@ export default function SettingsPage() {
             <div className={styles.actions}>
               <button
                 className={styles.saveButton}
-                disabled={vpnCodeSaving || !vpnActivationCode}
+                disabled={vpnCodeSaving || saving || verifying || vpnPreferencesSaving || !vpnActivationCode}
                 onClick={async () => {
+                  if (configBusy) return;
                   setVpnCodeSaving(true);
                   setVpnCodeMessage('');
-                  const res = await fetch('/api/admin/config', {
+                  try {
+                    const res = await fetch('/api/admin/config', {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                       vpnActivationCode: vpnActivationCode,
                       vpnProvider: 'expressvpn',
+                      expectedUpdatedAt: config.updatedAt,
+                      expectedRevision: config.providerRevision,
                     }),
                   });
-                  const data = await res.json();
-                  if (data.ok) {
+                    const data = await res.json();
+                    if (!res.ok || !data.ok) throw Error(data.error || t('vpn.saveFailed'));
                     setConfig(data.data);
                     setHasVpnCode(true);
                     setVpnActivationCode('');
                     setVpnProvider('expressvpn');
                     setVpnCodeMessage(t('vpn.configured'));
-                    // Refresh live status
-                    fetch('/api/vpn/status').then((r) => r.json()).then((s) => { if (s.ok) setVpnLive(s.data); }).catch(() => {});
-                  } else {
-                    setVpnCodeMessage(data.error || t('vpn.saveFailed'));
-                  }
-                  setVpnCodeSaving(false);
+                    try {
+                      const response = await fetch('/api/vpn/status', { cache: 'no-store' });
+                      const checked = await response.json();
+                      if (!response.ok || !checked.ok) throw Error('Readiness unavailable');
+                      setVpnLive(checked.data);
+                      if (checked.data.error || checked.data.provider !== 'expressvpn') setVpnCodeMessage(t('vpn.savedReadinessFailed'));
+                    } catch { setVpnCodeMessage(t('vpn.savedReadinessFailed')); }
+                  } catch (error) { setVpnCodeMessage(error instanceof Error ? error.message : t('vpn.saveFailed')); }
+                  finally { setVpnCodeSaving(false); }
                 }}
               >
                 {vpnCodeSaving ? t('vpn.saving') : hasVpnCode ? t('vpn.updateCode') : t('vpn.saveCode')}
               </button>
               {vpnCodeMessage && <span className={styles.message}>{vpnCodeMessage}</span>}
             </div>
-          </div>}
+          </div>
+
           <div className={styles.vpnStealthInfo}>
             <h3 className={styles.vpnStealthTitle}>{t('vpn.stealthTitle')}</h3>
             <p className={styles.toggleHint}>
@@ -752,15 +695,11 @@ export default function SettingsPage() {
             <button
               type="button"
               className={`${styles.toggle} ${config.communitySharing ? styles.toggleOn : ''}`}
+              disabled={saving || verifying || vpnCodeSaving || vpnPreferencesSaving}
               onClick={async () => {
                 const newValue = !config.communitySharing;
-                const res = await fetch('/api/admin/config', {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ communitySharing: newValue }),
-                });
-                const data = await res.json();
-                if (data.ok) setConfig(data.data);
+                try { const result = await patchPreferences({ communitySharing: newValue }); if (!result.ok) setMessage(result.error); }
+                catch (error) { setMessage(error instanceof Error ? error.message : t('extraction.saveFailed')); }
               }}
             >
               <span className={styles.toggleKnob} />
@@ -782,15 +721,11 @@ export default function SettingsPage() {
               <button
                 type="button"
                 className={`${styles.toggle} ${config.communityRegistrationOpen ? styles.toggleOn : ''}`}
+                disabled={saving || verifying || vpnCodeSaving || vpnPreferencesSaving}
                 onClick={async () => {
                   const newValue = !config.communityRegistrationOpen;
-                  const res = await fetch('/api/admin/config', {
-                    method: 'PATCH',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ communityRegistrationOpen: newValue }),
-                  });
-                  const data = await res.json();
-                  if (data.ok) setConfig(data.data);
+                  try { const result = await patchPreferences({ communityRegistrationOpen: newValue }); if (!result.ok) setMessage(result.error); }
+                  catch (error) { setMessage(error instanceof Error ? error.message : t('extraction.saveFailed')); }
                 }}
               >
                 <span className={styles.toggleKnob} />
@@ -841,10 +776,6 @@ interface MultiUserSectionProps {
 function MultiUserSection({ enabled, onEnabled }: MultiUserSectionProps) {
   const t = useTranslations('Settings');
   const [showForm, setShowForm] = useState(false);
-  const [adminUsername, setAdminUsername] = useState('');
-  const [adminPassword, setAdminPassword] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [avatar, setAvatar] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -870,12 +801,7 @@ function MultiUserSection({ enabled, onEnabled }: MultiUserSectionProps) {
     const res = await fetch('/api/admin/multi-user', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        adminUsername: adminUsername.trim(),
-        adminPassword,
-        displayName: displayName.trim() || null,
-        avatar,
-      }),
+      body: '{}',
     });
 
     const data = await res.json();
@@ -888,7 +814,6 @@ function MultiUserSection({ enabled, onEnabled }: MultiUserSectionProps) {
 
     onEnabled(data.data.backfillCount);
     setShowForm(false);
-    setAdminPassword('');
   };
 
   return (
@@ -915,34 +840,6 @@ function MultiUserSection({ enabled, onEnabled }: MultiUserSectionProps) {
 
       {showForm && (
         <form className={styles.fields} onSubmit={handleEnable}>
-          <input
-            type="text"
-            className={styles.input}
-            placeholder={t('multiUser.adminUsernamePlaceholder')}
-            value={adminUsername}
-            onChange={(e) => setAdminUsername(e.target.value)}
-            autoComplete="username"
-          />
-          <input
-            type="text"
-            className={styles.input}
-            placeholder={t('multiUser.displayNamePlaceholder')}
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-          />
-          <input
-            type="password"
-            className={styles.input}
-            placeholder={t('multiUser.adminPasswordPlaceholder')}
-            value={adminPassword}
-            onChange={(e) => setAdminPassword(e.target.value)}
-            autoComplete="new-password"
-          />
-          <p className={styles.toggleHint}>
-            {t('multiUser.passwordHint')}
-          </p>
-          <label className={styles.toggleHint}>{t('multiUser.yourAvatar')}</label>
-          <AvatarPicker value={avatar} onChange={setAvatar} name={displayName || adminUsername} />
           {error && <p className={styles.error}>{error}</p>}
           <button
             type="submit"

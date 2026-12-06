@@ -9,7 +9,8 @@ import {
   type NavigationSource,
 } from './navigate';
 import { extractPrices, type ExtractionFailureReason } from './extract-prices';
-import { getModelCosts } from './ai-registry';
+import { getModelCosts, estimateModelCost, type ExtractionUsage } from './ai-registry';
+import { sumTokenUsage } from 'thesidedoor-core/ai/usage';
 import { isKnownAirline } from './airline-urls';
 import { scrapeImportedFlight } from './imported-flight';
 import { assertFlightLinkSearch } from './flight-link';
@@ -17,8 +18,11 @@ import { getCountryProfile } from './country-profiles';
 import { expandQueryDates } from './scrape-dates';
 import { currentTravelContext, checkTravelAuthority, travelTransaction } from '../travel/context';
 import { flightTransaction, submitFlightJob } from '../travel/flights';
-import { currentTravelExecution, travelDelay } from '../travel/execution';
+import { currentTravelExecution, travelDelay, TravelCleanupError } from '../travel/execution';
+import { TravelJobError } from '../travel/errors';
 import { recordFlightAlertInTransaction } from '../notifications/flights';
+import { flightDayStart, hasFlightExpired } from '@/lib/criteria/flight-expiry';
+import { flightIdentifiers } from './identity/flight';
 
 const RETRYABLE_FAILURES: ExtractionFailureReason[] = [
   'empty_extraction',
@@ -106,16 +110,23 @@ interface ScrapeResult {
   queryId: string;
   status: 'success' | 'partial' | 'failed';
   snapshotsCount: number;
-  extractionCost: number;
+  extractionCost: number | null;
   error?: string;
 }
 
 interface PairScrapeResult {
   prices: import('./extract-prices').PriceData[];
-  inputTokens: number;
-  outputTokens: number;
+  usage: ExtractionUsage;
   sources: Set<string>;
   lastFailureReason: string | undefined;
+  availabilityConfirmed: boolean;
+  failures: string[];
+}
+
+async function checkScrapeFailure(error: unknown): Promise<void> {
+  if (error instanceof TravelCleanupError || error instanceof TravelJobError) throw error;
+  currentTravelExecution()?.check();
+  await checkTravelAuthority();
 }
 
 /**
@@ -149,36 +160,65 @@ async function scrapeOneDatePair(
   proxyUrl: string | undefined,
   vpnCountry: string | null,
 ): Promise<PairScrapeResult> {
+  const travelDateFallback = pairParams.dateFrom.toISOString().split('T')[0]!;
   if (pairParams.sourceUrl) {
-    const result = await scrapeImportedFlight({ ...pairParams, sourceUrl: pairParams.sourceUrl }, filters, undefined, countryProfile, proxyUrl);
-    return { prices: result.prices, inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens, sources: new Set(['google_flights']), lastFailureReason: result.failureReason };
+    const result = await scrapeImportedFlight(
+      { ...pairParams, sourceUrl: pairParams.sourceUrl },
+      filters,
+      undefined,
+      countryProfile,
+      proxyUrl,
+    );
+    return {
+      prices: result.prices,
+      usage: result.usage,
+      sources: new Set(['google_flights']),
+      lastFailureReason: result.failureReason,
+      availabilityConfirmed: !result.failureReason && result.prices.some(price => price.travelDate === travelDateFallback),
+      failures: result.failureReason ? [`google_flights: ${result.failureReason}`] : result.prices.some(price => price.travelDate === travelDateFallback) ? [] : ['google_flights: date_mismatch'],
+    };
   }
   const effectiveCurrency = pairParams.currency ?? null;
-  const travelDateFallback = pairParams.dateFrom.toISOString().split('T')[0]!;
 
   const sources = new Set<string>();
   let prices: import('./extract-prices').PriceData[] = [];
-  let inputTokens = 0;
-  let outputTokens = 0;
+  let usage = sumTokenUsage();
   let lastFailureReason: string | undefined;
+  let availabilityConfirmed = false;
+  let failures: string[] = [];
 
-  async function extractFromNav(nav: NavigationResult, attempt: number): Promise<void> {
+  async function extractFromNav(nav: NavigationResult, attempt: number): Promise<boolean> {
     sources.add(nav.source);
     const result = await extractPrices(
       nav.html, nav.url, travelDateFallback, filters, undefined, nav.resultsFound, nav.source, effectiveCurrency,
     );
     prices = prices.concat(result.prices);
-    inputTokens += result.usage.inputTokens;
-    outputTokens += result.usage.outputTokens;
+    usage = sumTokenUsage(usage, result.usage);
     if (result.failureReason) {
       lastFailureReason = result.failureReason;
       await saveDebugHtml(queryId, nav.html, attempt);
     } else {
-      lastFailureReason = undefined;
+      lastFailureReason = result.prices.length > 0 && !result.prices.some(price => price.travelDate === travelDateFallback) ? 'date_mismatch' : undefined;
     }
+    return !lastFailureReason && result.prices.some(price => price.travelDate === travelDateFallback);
+  }
+
+  async function extractDirectNav(nav: NavigationResult, airline: string, attempt: number): Promise<boolean> {
+    try {
+      if (await extractFromNav(nav, attempt)) return true;
+      failures.push(`${airline}: ${lastFailureReason ?? 'empty_extraction'}`);
+    } catch (error) {
+      await checkScrapeFailure(error);
+      lastFailureReason = 'llm_error';
+      failures.push(`${airline}: llm_error`);
+      usage = sumTokenUsage(usage, { inputTokens: null, outputTokens: null });
+      console.error(`[scrape] query=${queryId} pair=${travelDateFallback} source=${nav.source} extraction failed`);
+    }
+    return false;
   }
 
   for (let attempt = 1; attempt <= MAX_EXTRACT_ATTEMPTS; attempt++) {
+    failures = [];
     const vpnLabel = vpnCountry ? ` vpn=${vpnCountry}` : '';
     console.log(`[scrape] query=${queryId}${vpnLabel} pair=${travelDateFallback} extract attempt ${attempt}/${MAX_EXTRACT_ATTEMPTS}`);
 
@@ -190,15 +230,23 @@ async function scrapeOneDatePair(
         directAirlines.map(async (airline) => {
           try {
             const result = await navigateAirlineDirect(pairParams, airline, countryProfile, proxyUrl);
+            if (!result.resultsFound) failures.push(`${airline}: page_not_loaded`);
             return result.resultsFound ? result : null;
-          } catch {
+          } catch (error) {
+            await checkScrapeFailure(error);
+            failures.push(`${airline}: page_not_loaded`);
+            console.error(`[scrape] query=${queryId} pair=${travelDateFallback} airline=${airline} navigation failed`);
             return null;
           }
         })
       );
       const valid = results.filter((r): r is NavigationResult => r !== null);
-      for (const nav of valid) {
-        await extractFromNav(nav, attempt);
+      availabilityConfirmed = valid.length === directAirlines.length;
+      for (let index = 0; index < results.length; index++) {
+        const nav = results[index];
+        if (!nav) continue;
+        const complete = await extractDirectNav(nav, directAirlines[index]!, attempt);
+        availabilityConfirmed &&= complete;
       }
     }
 
@@ -237,11 +285,14 @@ async function scrapeOneDatePair(
               continue;
           }
         } catch (err) {
-          currentTravelExecution()?.check();
+          await checkScrapeFailure(err);
+          failures.push(`${source}: page_not_loaded`);
           console.error(`[scrape] query=${queryId} pair=${travelDateFallback} aggregator=${source} threw err=${err instanceof Error ? err.message : err}`);
           continue;
         }
-        await extractFromNav(nav, attempt);
+        availabilityConfirmed = await extractFromNav(nav, attempt);
+        if (availabilityConfirmed) failures = [];
+        else failures.push(`${source}: ${lastFailureReason ?? 'empty_extraction'}`);
         // all_filtered_out short-circuits — real flights existed, filters excluded them
         if (lastFailureReason === 'all_filtered_out') break;
       }
@@ -256,7 +307,7 @@ async function scrapeOneDatePair(
     }
   }
 
-  return { prices, inputTokens, outputTokens, sources, lastFailureReason };
+  return { prices, usage, sources, lastFailureReason: lastFailureReason ?? (failures.length ? 'page_not_loaded' : undefined), availabilityConfirmed, failures };
 }
 
 /** Scrape a single query for a single country pass (local or VPN). */
@@ -274,6 +325,7 @@ async function scrapeQueryForCountry(
     maxStops: number | null;
     maxDurationHours: number | null;
     timePreference: string;
+    strictDepartureTime?: boolean;
     cabinClass: string;
     flexibility: number;
     user: { preferredAggregators: string[] } | null;
@@ -286,7 +338,16 @@ async function scrapeQueryForCountry(
 ): Promise<ScrapeResult> {
   const cycleStartedAt = new Date();
   const countryProfile = vpnCountry ? getCountryProfile(vpnCountry) : undefined;
-  if (searchParams.sourceUrl) assertFlightLinkSearch(searchParams.sourceUrl, { ...searchParams, dateFrom: searchParams.dateFrom.toISOString().slice(0, 10), dateTo: searchParams.dateTo.toISOString().slice(0, 10), cabinClass: searchParams.cabinClass ?? 'economy', tripType: searchParams.tripType ?? 'round_trip', flexibility: query.flexibility });
+  if (searchParams.sourceUrl) {
+    assertFlightLinkSearch(searchParams.sourceUrl, {
+      ...searchParams,
+      dateFrom: searchParams.dateFrom.toISOString().slice(0, 10),
+      dateTo: searchParams.dateTo.toISOString().slice(0, 10),
+      cabinClass: searchParams.cabinClass ?? 'economy',
+      tripType: searchParams.tripType ?? 'round_trip',
+      flexibility: query.flexibility,
+    });
+  }
 
   const directAirlines = query.preferredAirlines.filter(isKnownAirline);
   const useAirlineDirect = directAirlines.length > 0;
@@ -305,6 +366,7 @@ async function scrapeQueryForCountry(
     maxDurationHours: query.maxDurationHours,
     preferredAirlines: query.preferredAirlines,
     timePreference: query.timePreference,
+    strictDepartureTime: query.strictDepartureTime ?? false,
     cabinClass: query.cabinClass,
   };
   const provider = config?.provider ?? 'anthropic';
@@ -328,11 +390,12 @@ async function scrapeQueryForCountry(
   console.log(`[scrape] query=${queryId} expanded into ${pairs.length} date pair(s)`);
 
   let allPrices: import('./extract-prices').PriceData[] = [];
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
+  let totalUsage = sumTokenUsage();
   let lastFailureReason: string | undefined;
   const sources = new Set<string>();
   const scrapedTravelDates = new Set<string>();
+  const incompleteTravelDates = new Set<string>();
+  const partialFailures: string[] = [];
 
   for (const pair of pairs) {
     const pairTravelDate = pair.outbound.toISOString().slice(0, 10);
@@ -350,26 +413,30 @@ async function scrapeQueryForCountry(
         queryId, pairParams, filters, directAirlines, useAirlineDirect, aggregatorChain, countryProfile, proxyUrl, vpnCountry,
       );
     } catch (err) {
-      currentTravelExecution()?.check();
+      await checkScrapeFailure(err);
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[scrape] query=${queryId} pair=${pairTravelDate} threw err=${msg}`);
+      totalUsage = sumTokenUsage(totalUsage, { inputTokens: null, outputTokens: null });
       lastFailureReason = lastFailureReason ?? 'page_not_loaded';
+      incompleteTravelDates.add(pairTravelDate);
+      partialFailures.push(`${pairTravelDate}: check_failed`);
       continue;
     }
 
     allPrices = allPrices.concat(pairResult.prices);
-    totalInputTokens += pairResult.inputTokens;
-    totalOutputTokens += pairResult.outputTokens;
+    totalUsage = sumTokenUsage(totalUsage, pairResult.usage);
     for (const s of pairResult.sources) sources.add(s);
     if (pairResult.lastFailureReason) {
       lastFailureReason = pairResult.lastFailureReason;
     }
-    // Only mark this travelDate as authoritatively scraped if the pair
-    // produced prices. Without this gate, a pair that hit page_not_loaded
-    // or llm_error would still flag prior snapshots for that date as
-    // sold_out, even though we did not actually verify availability.
-    if (pairResult.prices.length > 0) {
+    // A successful member of a partially checked date cannot establish which
+    // other flights disappeared. Retain its fares but withhold tombstones for
+    // the date until every attempted source completed its extraction.
+    if (pairResult.availabilityConfirmed && pairResult.prices.some(price => price.travelDate === pairTravelDate)) {
       scrapedTravelDates.add(pairTravelDate);
+    } else {
+      incompleteTravelDates.add(pairTravelDate);
+      partialFailures.push(`${pairTravelDate}: ${pairResult.failures.join(', ') || 'check_incomplete'}`);
     }
   }
 
@@ -377,8 +444,18 @@ async function scrapeQueryForCountry(
   // sold-out detection compares this observation with the previous scrape.
   const seen = new Set<string>();
   allPrices = allPrices.filter((p) => {
-    const identity = (p.flightNumber ?? '').replace(/\s+/g, '').toUpperCase() || p.departureTime || '';
-    const key = JSON.stringify([p.airline, identity, p.price, p.currency, p.travelDate, vpnCountry ?? null]);
+    const identity =
+      (p.flightNumber ?? '').replace(/\s+/g, '').toUpperCase() ||
+      p.departureTime ||
+      '';
+    const key = JSON.stringify([
+      p.airline,
+      identity,
+      p.price,
+      p.currency,
+      p.travelDate,
+      vpnCountry ?? null,
+    ]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -386,16 +463,13 @@ async function scrapeQueryForCountry(
 
   allPrices.sort((a, b) => a.price - b.price);
 
-  const extractionCost =
-    (totalInputTokens / 1000) * costs.costPer1kInput +
-    (totalOutputTokens / 1000) * costs.costPer1kOutput;
+  const extractionCost = estimateModelCost(totalUsage, costs);
 
   await prisma.apiUsageLog.create({
     data: {
       provider,
       model,
-      inputTokens: totalInputTokens,
-      outputTokens: totalOutputTokens,
+      ...totalUsage,
       costUsd: extractionCost,
       operation: 'extract-prices',
       durationMs: 0,
@@ -408,13 +482,7 @@ async function scrapeQueryForCountry(
   // matching against rows persisted before this rollout (kept in memory only,
   // never written to the DB).
   const withFlightIds = allPrices.map((p) => {
-    const timePart = (p.departureTime ?? '').replace(/[^0-9]/g, '') || '0000';
-    const airlinePart = p.airline.replace(/[^a-zA-Z0-9]/g, '').substring(0, 20);
-    const flightNumberPart = (p.flightNumber ?? '').replace(/\s+/g, '').toUpperCase();
-    const idTail = flightNumberPart || timePart;
-    const flightId = `${airlinePart}-${idTail}-${query.origin}-${query.destination}-${p.travelDate}`;
-    const flightIdLegacy = `${airlinePart}-${timePart}-${query.origin}-${query.destination}-${p.travelDate}`;
-    return { ...p, flightId, flightIdLegacy };
+    return { ...p, ...flightIdentifiers(query.origin, query.destination, p) };
   });
 
   // Sold-out detection: scope by BOTH queryId AND vpnCountry to avoid cross-country false positives
@@ -501,7 +569,7 @@ async function scrapeQueryForCountry(
 
     if (withFlightIds.length > 0) await recordFlightAlertInTransaction(tx, queryId, cycleStartedAt);
 
-    console.log(`[scrape] query=${queryId} vpn=${vpnCountry ?? 'local'} finished — ${allPrices.length} prices, cost=$${extractionCost.toFixed(4)}`);
+    console.log(`[scrape] query=${queryId} vpn=${vpnCountry ?? 'local'} finished, ${allPrices.length} prices, cost=${extractionCost === null ? 'unknown' : `$${extractionCost.toFixed(4)}`}`);
     const failureReason = allPrices.length === 0 ? lastFailureReason : undefined;
     const failureMessages: Record<string, string> = {
       page_not_loaded: 'Page did not load results — blocked, CAPTCHA, or timeout.',
@@ -511,14 +579,17 @@ async function scrapeQueryForCountry(
       llm_error: 'LLM call failed (timeout, rate limit, or provider error). The provider may be temporarily unavailable.',
       json_parse_error: 'LLM returned invalid JSON. Provider output was malformed or truncated.',
     };
-    const errorMsg = failureReason ? failureMessages[failureReason] : undefined;
+    const errorMsg = allPrices.length > 0 && incompleteTravelDates.size > 0
+      ? `Some flight checks did not complete (${partialFailures.slice(0, 20).join('; ')}). Fares from successful checks were retained; unavailable flights were not inferred for these dates.`
+      : failureReason ? failureMessages[failureReason] : undefined;
+    const status = allPrices.length === 0 ? 'failed' : incompleteTravelDates.size > 0 ? 'partial' : 'success';
 
     const sourceLabel = sources.size === 1 ? [...sources][0]! : [...sources].join('+');
 
     await tx.fetchRun.update({
       where: { id: fetchRunId },
       data: {
-        status: allPrices.length > 0 ? 'success' : 'failed',
+        status,
         source: sourceLabel,
         snapshotsCount: allPrices.length,
         extractionCost,
@@ -529,7 +600,7 @@ async function scrapeQueryForCountry(
 
     return {
       queryId,
-      status: allPrices.length > 0 ? 'success' : 'failed',
+      status,
       snapshotsCount: allPrices.length,
       extractionCost,
       error: errorMsg,
@@ -553,8 +624,8 @@ export async function runScrapeForQuery(
     where: { id: queryId },
     include: { user: { select: { preferredAggregators: true } } },
   });
-  if (!query || !query.active) {
-    const errorMsg = 'Query not found or inactive';
+  if (!query || !query.active || hasFlightExpired(query)) {
+    const errorMsg = 'Query not found, inactive or expired';
     // If the caller pre-created an in_progress row, finalize it here so
     // the manual scrape endpoint's lock doesn't see a stuck row forever
     // and refuse all future refreshes.
@@ -564,7 +635,7 @@ export async function runScrapeForQuery(
         data: { status: 'failed', error: errorMsg, completedAt: new Date() },
       }));
     }
-    return { queryId, status: 'failed', snapshotsCount: 0, extractionCost: 0, error: errorMsg };
+    return { queryId, status: 'failed', snapshotsCount: 0, extractionCost: null, error: errorMsg };
   }
 
   const config = currentTravelContext()!.config;
@@ -598,7 +669,7 @@ export async function runScrapeForQuery(
       queryId, query, searchParams, config, vpnCountry ?? null, proxyUrl, fetchRun.id
     );
   } catch (err) {
-    currentTravelExecution()?.check();
+    await checkScrapeFailure(err);
     const errorMsg = err instanceof Error ? err.message : String(err);
     // Log before updating the DB row so cron operators can diagnose silent
     // failures from logs alone (issue #65). Without this, the only signal
@@ -608,7 +679,7 @@ export async function runScrapeForQuery(
       where: { id: fetchRun.id },
       data: { status: 'failed', error: errorMsg, completedAt: new Date() },
     }));
-    return { queryId, status: 'failed', snapshotsCount: 0, extractionCost: 0, error: errorMsg };
+    return { queryId, status: 'failed', snapshotsCount: 0, extractionCost: null, error: errorMsg };
   }
 }
 
@@ -744,7 +815,7 @@ async function runScrapeAllInner(): Promise<ScrapeResult[]> {
       active: true,
       OR: [
         { isSeed: true },
-        { expiresAt: { gt: new Date() } },
+        { dateFrom: { gte: flightDayStart() } },
       ],
     },
     include: {

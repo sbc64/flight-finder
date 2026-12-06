@@ -1,3 +1,12 @@
+import type { createRequestAccessFixture } from '@/test/access-fixture';
+const sessionBoundary = vi.hoisted(() => ({ fixture: null as ReturnType<typeof createRequestAccessFixture> | null }));
+vi.mock('@/lib/sidedoor/access/service', async () => {
+  const { createRequestAccessFixture } = await import('@/test/access-fixture');
+  const fixture = createRequestAccessFixture(); sessionBoundary.fixture = fixture;
+  return { sharedAccess: fixture.access, sharedProfiles: fixture.profiles, SHARED_SESSION_COOKIE: 'ft-session' };
+});
+vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => sessionBoundary.fixture?.token ? { value: sessionBoundary.fixture.token } : undefined }) }));
+beforeEach(() => sessionBoundary.fixture!.resetRequest());
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 
@@ -21,30 +30,29 @@ vi.mock('@/lib/redis', () => ({
   },
 }));
 
-vi.mock('next/headers', () => ({
-  cookies: vi.fn().mockResolvedValue({ get: vi.fn(), set: vi.fn(), delete: vi.fn() }),
-}));
 
 vi.mock('@/lib/prisma', () => {
-  const db = {
+  const database = {
+    user: { findUnique: async () => sessionBoundary.fixture!.user },
     query: { create: mockQueryCreate },
     priceSnapshot: { createMany: mockSnapshotCreateMany },
     extractionConfig: { findUnique: async () => ({ multiUserMode: false }) },
     $executeRaw: vi.fn().mockResolvedValue(0),
   };
-  return { prisma: { ...db, $transaction: async (work: (tx: typeof db) => Promise<unknown>) => work(db) } };
+  return {
+    prisma: {
+      ...database,
+      $transaction: async (operation: (tx: typeof database) => Promise<unknown>) => operation(database),
+    },
+  };
 });
 
 const mockIsMultiUserEnabled = vi.fn().mockResolvedValue(false);
-const mockGetCurrentUser = vi.fn().mockResolvedValue(null);
 
 vi.mock('@/lib/multi-user', () => ({
   isMultiUserEnabled: () => mockIsMultiUserEnabled(),
 }));
 
-vi.mock('@/lib/user-auth', () => ({
-  getCurrentUser: () => mockGetCurrentUser(),
-}));
 
 import { POST } from './route';
 import { FLIGHT_IMPORT_URL } from '@/test/import-fixtures';
@@ -77,6 +85,59 @@ const validBody = {
 };
 
 describe('POST /api/queries', () => {
+  it.each(['round_trip', 'one_way'])('tracks a pinned %s through its outbound UTC day', async tripType => {
+    const response = await POST(makeRequest({ ...validBody, tripType, flexibility: 3,
+      routes: [{ ...validBody.routes[0], date: '2026-06-17', returnDate: '2026-06-25' }],
+    }));
+    expect(response.status).toBe(201);
+    expect(mockQueryCreate.mock.calls[0]?.[0].data).toMatchObject({
+      dateFrom: new Date('2026-06-17'), expiresAt: new Date('2026-06-18'),
+    });
+  });
+
+  it('expires an unpinned tracker after departure instead of return plus flexibility', async () => {
+    expect((await POST(makeRequest({ ...validBody, flexibility: 3 }))).status).toBe(201);
+    expect(mockQueryCreate.mock.calls[0]?.[0].data.expiresAt).toEqual(new Date('2026-06-16'));
+  });
+
+  it.each([
+    { timePreference: 'morning', strictDepartureTime: 'false' },
+    { timePreference: 'any', strictDepartureTime: true },
+    { timePreference: 'invalid', strictDepartureTime: false },
+  ])('rejects invalid departure criteria before creating a tracker: %j', async (criteria) => {
+    const res = await POST(makeRequest({ ...validBody, ...criteria }));
+    expect(res.status).toBe(400);
+    expect(mockQueryCreate.mock.calls).toEqual([]);
+  });
+
+  it.each([null, '19:00', '09:00 UTC'])('rejects an incompatible strict seed departure %s', async (departureTime) => {
+    const res = await POST(makeRequest({ ...validBody, timePreference: 'morning', strictDepartureTime: true,
+      routes: [{ ...validBody.routes[0], selectedFlights: [{ travelDate: '2026-06-15', airline: 'Delta', price: 300, departureTime }] }],
+    }));
+    expect(res.status).toBe(400);
+    expect(mockQueryCreate.mock.calls).toEqual([]);
+  });
+
+  it('stores explicit departure criteria and the selected flight clock and identity', async () => {
+    const res = await POST(makeRequest({ ...validBody, timePreference: 'morning', strictDepartureTime: true,
+      routes: [{ ...validBody.routes[0], selectedFlights: [{ travelDate: '2026-06-15', airline: 'Delta', price: 300, departureTime: '09:00', arrivalTime: '12:00', flightNumber: 'DL 345' }] }],
+    }));
+    expect(res.status).toBe(201);
+    expect(mockQueryCreate.mock.calls[0]?.[0].data).toMatchObject({ timePreference: 'morning', strictDepartureTime: true });
+    expect(mockSnapshotCreateMany.mock.calls[0]?.[0].data[0]).toMatchObject({ departureTime: '09:00', arrivalTime: '12:00', flightNumber: 'DL 345', flightId: 'Delta-DL345-JFK-LAX-2026-06-15' });
+  });
+
+  it('keeps strict filtering disabled for existing create requests', async () => {
+    const res = await POST(makeRequest(validBody));
+    expect(res.status).toBe(201);
+    expect(mockQueryCreate.mock.calls[0]?.[0].data.strictDepartureTime).toBe(false);
+  });
+
+  it.each([null, 123, {}, ' '])('rejects malformed airline metadata before deriving a flight identity: %j', async (airline) => {
+    const res = await POST(makeRequest({ ...validBody, routes: [{ ...validBody.routes[0], selectedFlights: [{ travelDate: '2026-06-15', price: 300, airline }] }] }));
+    expect(res.status).toBe(400);
+    expect(mockQueryCreate.mock.calls).toEqual([]);
+  });
   it('stores an imported itinerary without trusting client-supplied seed prices', async () => {
     const parsed = flightLinkQuery(FLIGHT_IMPORT_URL);
     const res = await POST(makeRequest({ ...parsed, rawInput: 'Selected ORD to DUS round trip', routes: [{ origin: 'ORD', destination: 'DUS', originName: 'Chicago', destinationName: 'Dusseldorf', selectedFlights: [{ price: 1, airline: 'Invented', travelDate: parsed.dateFrom, bookingUrl: FLIGHT_IMPORT_URL }] }] }));
@@ -84,12 +145,14 @@ describe('POST /api/queries', () => {
     expect(mockQueryCreate.mock.calls.at(-1)?.[0].data).toMatchObject({ sourceUrl: FLIGHT_IMPORT_URL, origin: 'ORD', destination: 'DUS', flexibility: 0 });
     expect(mockSnapshotCreateMany).not.toHaveBeenCalled();
   });
+
   it('rejects changing the return date of an imported itinerary before creating a tracker', async () => {
     const parsed = flightLinkQuery(FLIGHT_IMPORT_URL);
     const res = await POST(makeRequest({ ...parsed, dateTo: '2026-10-20', rawInput: 'Selected flight', origin: 'ORD', destination: 'DUS' }));
     expect(res.status).toBe(400);
     expect(mockQueryCreate).not.toHaveBeenCalled();
   });
+
   it('rejects old split estimates before writing trackers or snapshots', async () => {
     const res = await POST(makeRequest({ ...validBody, routes: [{ ...validBody.routes[0], selectedFlights: [{
       travelDate: '2026-06-15', price: 2991, currency: 'CAD',
@@ -100,11 +163,11 @@ describe('POST /api/queries', () => {
     expect(mockQueryCreate).not.toHaveBeenCalled();
     expect(mockSnapshotCreateMany).not.toHaveBeenCalled();
   });
-  beforeEach(() => {
+  beforeEach(async () => {
     mockQueryCreate.mockClear();
     mockSnapshotCreateMany.mockClear();
     mockIsMultiUserEnabled.mockResolvedValue(false);
-    mockGetCurrentUser.mockResolvedValue(null);
+    await sessionBoundary.fixture!.signIn(null);
     mockRedisIncr.mockResolvedValue(1);
     mockRedisExpire.mockResolvedValue(1);
     mockRedisTtl.mockResolvedValue(600);
@@ -324,7 +387,7 @@ describe('POST /api/queries', () => {
 
   it('rejects anonymous submission with 401 when multi user mode is on', async () => {
     mockIsMultiUserEnabled.mockResolvedValue(true);
-    mockGetCurrentUser.mockResolvedValue(null);
+    await sessionBoundary.fixture!.signIn(null);
     const res = await POST(makeRequest(validBody));
     expect(res.status).toBe(401);
     expect(mockQueryCreate).not.toHaveBeenCalled();
@@ -332,7 +395,7 @@ describe('POST /api/queries', () => {
 
   it('attaches userId when a user session is present in multi user mode', async () => {
     mockIsMultiUserEnabled.mockResolvedValue(true);
-    mockGetCurrentUser.mockResolvedValue({ id: 'user_42' });
+    await sessionBoundary.fixture!.signIn({ id: 'user_42' });
     const res = await POST(makeRequest(validBody));
     expect(res.status).toBe(201);
     const createCall = mockQueryCreate.mock.calls[0]![0] as { data: { userId: string | null } };
@@ -341,7 +404,7 @@ describe('POST /api/queries', () => {
 
   it('leaves userId null in solo mode even when a user session is present', async () => {
     mockIsMultiUserEnabled.mockResolvedValue(false);
-    mockGetCurrentUser.mockResolvedValue({ id: 'user_42' });
+    await sessionBoundary.fixture!.signIn({ id: 'user_42' });
     const res = await POST(makeRequest(validBody));
     expect(res.status).toBe(201);
     const createCall = mockQueryCreate.mock.calls[0]![0] as { data: { userId: string | null } };

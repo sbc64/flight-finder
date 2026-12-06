@@ -15,6 +15,8 @@ import { FlightPicker, type RouteFlights } from './FlightPicker';
 import { LinkImport } from './travel/LinkImport';
 import { LinkBanner, type CreatedTracker } from './LinkBanner';
 import { ManualEntryForm, type ManualFormValues } from './ManualEntryForm';
+import { ParseControls } from './parsing/ParseControls';
+import { requestFlightParse, ParseClientError } from '@/lib/parsing/client';
 
 // "ft-" prefix kept across the Flight Finder rename so existing browsers preserve state.
 const PREVIEW_STORAGE_KEY_BASE = 'ft-preview-run';
@@ -102,6 +104,14 @@ export function SearchBar({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const parseController = useRef<AbortController | null>(null);
+  const [backgroundParse, setBackgroundParse] = useState(false);
+  const [parseStatus, setParseStatus] = useState<string | null>(null);
+  useEffect(() => () => {
+    const controller = parseController.current;
+    parseController.current = null;
+    controller?.abort();
+  }, []);
 
   const [conversation, setConversation] = useState<ConversationMessage[]>([]);
   const [ambiguities, setAmbiguities] = useState<ParseAmbiguity[]>([]);
@@ -122,6 +132,7 @@ export function SearchBar({
   const [manualMode, setManualMode] = useState(false);
   const [manualRawInput, setManualRawInput] = useState('');
   const [manualFormValues, setManualFormValues] = useState<ManualFormValues | null>(null);
+  const searchMethodChosen = useRef(false);
 
   useEffect(() => {
     fetch('/api/preview')
@@ -141,9 +152,11 @@ export function SearchBar({
         if (d.data.defaultCurrency) setAdminCurrency(d.data.defaultCurrency);
         if (typeof d.data.maxTrackedPerRoute === 'number') setMaxTrackedPerRoute(d.data.maxTrackedPerRoute);
         if (typeof d.data.previewMaxCombos === 'number') setPreviewMaxCombos(d.data.previewMaxCombos);
-        const searchMethod = d.data.defaultSearchMethod === 'manual' ? 'manual' : 'ai';
-        setActiveSearchMethod(searchMethod);
-        setManualMode(searchMethod === 'manual');
+        if (!searchMethodChosen.current) {
+          const searchMethod = d.data.defaultSearchMethod === 'manual' ? 'manual' : 'ai';
+          setActiveSearchMethod(searchMethod);
+          setManualMode(searchMethod === 'manual');
+        }
       })
       .catch(() => {});
   }, []);
@@ -152,6 +165,7 @@ export function SearchBar({
     const saved = readSavedPreview(storageKey);
     if (!saved) return;
 
+    searchMethodChosen.current = true;
     setParsed(saved.parsed);
     setQuery(saved.query);
     setManualRawInput(saved.manualRawInput);
@@ -161,20 +175,17 @@ export function SearchBar({
   }, [storageKey]);
 
   const doParse = useCallback(async (input: string, history: ConversationMessage[]): Promise<boolean> => {
+    parseController.current?.abort();
+    const controller = new AbortController();
+    parseController.current = controller;
+    searchMethodChosen.current = true;
     setLoading(true);
     setError(null);
 
     try {
-      const res = await fetch('/api/parse', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query: input,
-          conversationHistory: history.length > 0 ? history : undefined,
-        }),
-      });
-
-      const data = await res.json();
+      const data = await requestFlightParse({ query: input, conversationHistory: history.length > 0 ? history : undefined }, backgroundParse, controller.signal,
+        job => { if (parseController.current === controller) setParseStatus(job?.status ?? null); });
+      if (parseController.current !== controller || controller.signal.aborted) return false;
 
       if (!data.ok) {
         setError(data.error || t('parseFailed'));
@@ -208,13 +219,15 @@ export function SearchBar({
         setConversation((prev) => [...prev, ...assistantTurns]);
       }
       return true;
-    } catch {
-      setError(t('networkError'));
+    } catch (error) {
+      if (parseController.current !== controller) return false;
+      setError(error instanceof ParseClientError && error.code === 'cancellation_unconfirmed' ? t('parseCancellationFailed')
+        : controller.signal.aborted ? t('parseCancelled') : error instanceof ParseClientError ? t('backgroundParseFailed') : t('networkError'));
       return false;
     } finally {
-      setLoading(false);
+      if (parseController.current === controller) { setLoading(false); setParseStatus(null); parseController.current = null; }
     }
-  }, [adminCurrency, t]);
+  }, [adminCurrency, backgroundParse, t]);
 
   useEffect(() => {
     if (!previewRunId || !parsed) return;
@@ -402,6 +415,7 @@ export function SearchBar({
           maxDurationHours: parsed.maxDurationHours ?? null,
           preferredAirlines: parsed.preferredAirlines,
           timePreference: parsed.timePreference,
+          strictDepartureTime: parsed.strictDepartureTime ?? false,
           currency: parsed.currency,
           cabinClass: parsed.cabinClass,
           tripType: parsed.tripType,
@@ -530,6 +544,7 @@ export function SearchBar({
     <div className={styles.root}>
       <LinkImport onBusy={setLoading} kind="flights" disabled={loading || previewLoading} value={parsed?.sourceUrl} onClear={() => { setParsed(null); setPreviewRoutes(null); setPreviewRunId(null); clearSavedPreview(storageKey); }} onImport={draft => {
         if (!draft.flight) return;
+        searchMethodChosen.current = true;
         setParsed(draft.flight); setManualMode(false); setPreviewRoutes(null); setPreviewRunId(null); setCreatedTrackers(null); setAmbiguities([]); setError(null);
         setQuery(`${draft.flight.origin} to ${draft.flight.destination} ${draft.flight.dateFrom}${draft.flight.tripType === 'round_trip' ? ` returning ${draft.flight.dateTo}` : ''}`);
         setManualRawInput(''); clearSavedPreview(storageKey);
@@ -537,6 +552,7 @@ export function SearchBar({
       {manualMode ? (
         <ManualEntryForm
           onSubmit={(nextParsed, rawInput, formValues) => {
+            searchMethodChosen.current = true;
             setParsed(nextParsed);
             setManualRawInput(rawInput);
             setManualFormValues(formValues);
@@ -544,6 +560,7 @@ export function SearchBar({
             setEditingValues(null);
           }}
           onCancel={() => {
+            searchMethodChosen.current = true;
             setActiveSearchMethod('ai');
             setManualMode(false);
             setEditingValues(null);
@@ -561,7 +578,10 @@ export function SearchBar({
               className={styles.input}
               placeholder={t('placeholder')}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                searchMethodChosen.current = true;
+                setQuery(e.target.value);
+              }}
               onKeyDown={handleKeyDown}
               disabled={loading}
               autoFocus
@@ -581,6 +601,8 @@ export function SearchBar({
             </button>
           </div>
 
+          <ParseControls background={backgroundParse} busy={loading} status={parseStatus} onChange={setBackgroundParse} onCancel={() => parseController.current?.abort()} />
+
           <div className={styles.hints}>
             {[t('example1'), t('example2'), t('example3')].map((example, i) => (
               <span key={i}>
@@ -589,6 +611,7 @@ export function SearchBar({
                   type="button"
                   className={styles.hintBtn}
                   onClick={() => {
+                    searchMethodChosen.current = true;
                     setQuery(example);
                     inputRef.current?.focus();
                   }}
@@ -638,6 +661,7 @@ export function SearchBar({
                 type="button"
                 className={styles.manualToggle}
                 onClick={() => {
+                  searchMethodChosen.current = true;
                   setError(null);
                   setAmbiguities([]);
                   setPartialParsed(null);
@@ -680,6 +704,13 @@ export function SearchBar({
           vpnCountries={vpnCountries}
           onVpnCountriesChange={setVpnCountries}
           previewMaxCombos={previewMaxCombos}
+          onDepartureCriteriaChange={(timePreference, strictDepartureTime) => {
+            setParsed({ ...parsed, timePreference, strictDepartureTime });
+            setManualFormValues((values) => values ? { ...values, timePreference, strictDepartureTime } : null);
+            setPreviewRoutes(null);
+            setPreviewRunId(null);
+            clearSavedPreview(storageKey);
+          }}
         />
       )}
 

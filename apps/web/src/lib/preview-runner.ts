@@ -7,6 +7,7 @@
  */
 import { mkdir, writeFile } from 'fs/promises';
 import { createHash } from 'crypto';
+import { departureCriteriaError } from './criteria/departure';
 import { prisma } from '@/lib/prisma';
 import { currentTravelContext } from './travel/context';
 import { withPreviewTravelAdmission } from './travel/preview';
@@ -22,7 +23,9 @@ import {
   type OneWayEstimate,
 } from '@/lib/preview-run';
 import { isValidPriceAmount } from '@/lib/limits';
-import { getModelCosts, resolveApiKey } from '@/lib/scraper/ai-registry';
+import { getModelCosts, estimateModelCost, resolveApiKey, resolveProviderCredentials, CLI_PROVIDERS } from '@/lib/scraper/ai-registry';
+import { sumTokenUsage } from 'thesidedoor-core/ai/usage';
+import type { CredentialValues } from 'thesidedoor-core/ai';
 import { isKnownAirline } from '@/lib/scraper/airline-urls';
 import { extractPrices, type ExtractionFailureReason, type PriceData } from '@/lib/scraper/extract-prices';
 import { navigateAirlineDirect, navigateGoogleFlights } from '@/lib/scraper/navigate';
@@ -35,7 +38,6 @@ import {
   isGoogleFlightsLoadingShell,
   isPreviewTooFarInFuture,
   previewTooFarInFutureMessage,
-  type PreviewDatePair,
 } from '@/lib/preview-utils';
 
 const RETRYABLE_FAILURES: ExtractionFailureReason[] = [
@@ -63,7 +65,7 @@ export function parsePreviewConcurrency(raw: string | undefined = process.env.PR
   return Math.min(parsed, 10);
 }
 
-export const PREVIEW_CONCURRENCY = parsePreviewConcurrency();
+const PREVIEW_CONCURRENCY = parsePreviewConcurrency();
 
 /**
  * Redis key prefix for the per IP concurrent preview admission counter.
@@ -168,7 +170,7 @@ export async function releasePreviewAdmission(clientIp: string): Promise<void> {
   }
 }
 
-export type RouteResult = RouteResultPayload;
+type RouteResult = RouteResultPayload;
 
 /**
  * Resolved extraction context shared across all routes in a single
@@ -178,7 +180,8 @@ export type RouteResult = RouteResultPayload;
  * share this same object. Issue 65 audit finding A4: customBaseUrl
  * added so extractPrices can avoid its own DB read.
  */
-export interface ExtractionContext {
+interface ExtractionContext {
+  credentials?: CredentialValues;
   reasoningEffort?: import('./scraper/cli-model-types').ReasoningSelection;
   provider: string;
   model: string;
@@ -187,7 +190,7 @@ export interface ExtractionContext {
   /** Pre-resolved API key (DB-stored key decrypted, else env), resolved once
    *  per preview so workers don't decrypt on every attempt (#149). */
   apiKey: string;
-  costs: { costPer1kInput: number; costPer1kOutput: number };
+  costs: ReturnType<typeof getModelCosts>;
 }
 
 interface ScrapeRouteParams {
@@ -204,6 +207,7 @@ interface ScrapeRouteParams {
   maxDurationHours: number | null;
   preferredAirlines: string[];
   timePreference: string;
+  strictDepartureTime?: boolean;
   currency: string | null;
   context: ExtractionContext;
   /** Unique task slot. Threaded into the debug HTML filename so two
@@ -245,7 +249,7 @@ export function buildCacheKey(
   cabinClass: string,
   tripType: string,
   currency: string | null,
-  filters?: Pick<PreviewRequestPayload, 'maxPrice' | 'maxStops' | 'maxDurationHours' | 'preferredAirlines' | 'timePreference'>,
+  filters?: Pick<PreviewRequestPayload, 'maxPrice' | 'maxStops' | 'maxDurationHours' | 'preferredAirlines' | 'timePreference' | 'strictDepartureTime'>,
 ): string {
   const hash = createHash('sha256')
     .update(`${origin}:${destination}:${dateFrom}:${dateTo}:${cabinClass}:${tripType}:${currency ?? 'auto'}:${JSON.stringify(filters ?? null)}`)
@@ -254,13 +258,14 @@ export function buildCacheKey(
   // v2 separates actual fares from the old cached OW+OW PriceData arrays.
   return `preview:v2:${hash}`;
 }
-
-export { buildPreviewDatePairs, type PreviewDatePair };
+export { buildPreviewDatePairs };
 
 export function validatePreviewPayload(
   payload: PreviewRequestPayload,
   maxCombos = 24,
 ): PreviewValidationResult {
+  const departureError = departureCriteriaError(payload.timePreference, payload.strictDepartureTime);
+  if (departureError) throw new Error(departureError);
   const { dateFrom, dateTo, outboundDates, returnDates, origins, destinations, tripType } = payload;
 
   if (origins.length === 0 || destinations.length === 0 || !dateFrom || !dateTo) {
@@ -320,8 +325,8 @@ async function scrapeGoogleOneWayLeg(
 ): Promise<{
   prices: PriceData[];
   failureReason?: ExtractionFailureReason;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
 }> {
   const startedAt = Date.now();
   const searchParams = {
@@ -339,6 +344,7 @@ async function scrapeGoogleOneWayLeg(
     maxDurationHours: params.maxDurationHours,
     preferredAirlines: params.preferredAirlines,
     timePreference: params.timePreference,
+    strictDepartureTime: params.strictDepartureTime ?? false,
     cabinClass: params.cabinClass,
   };
 
@@ -359,19 +365,19 @@ async function scrapeGoogleOneWayLeg(
       reasoningEffort: params.context.reasoningEffort,
       extractTimeoutSeconds: params.context.extractTimeoutSeconds,
       apiKey: params.context.apiKey,
+      credentials: params.context.credentials,
     },
   );
 
   const { provider, model, costs } = params.context;
   const inputTokens = usage.inputTokens;
   const outputTokens = usage.outputTokens;
-  const cost = (inputTokens / 1000) * costs.costPer1kInput + (outputTokens / 1000) * costs.costPer1kOutput;
+  const cost = estimateModelCost(usage, costs);
   await prisma.apiUsageLog.create({
     data: {
       provider,
       model,
-      inputTokens,
-      outputTokens,
+      ...usage,
       costUsd: cost,
       operation: 'preview-flights',
       durationMs: Date.now() - startedAt,
@@ -401,7 +407,7 @@ async function scrapeOneWayEstimate(params: ScrapeRouteParams): Promise<OneWayEs
   if (outbound.failureReason || outbound.prices.length === 0) {
     throw new Error(`Could not load outbound flights for ${origin}→${destination}`);
   }
-  const inbound = await scrapeGoogleOneWayLeg(params, destination, origin, dateTo, dateToStr);
+  const inbound = await scrapeGoogleOneWayLeg({ ...params, timePreference: 'any', strictDepartureTime: false }, destination, origin, dateTo, dateToStr);
   if (inbound.failureReason || inbound.prices.length === 0) {
     throw new Error(`Could not load return flights for ${destination}→${origin}`);
   }
@@ -430,7 +436,7 @@ async function scrapeRoute(params: ScrapeRouteParams): Promise<PriceData[]> {
     const result = await scrapeImportedFlight({ ...params, sourceUrl: params.sourceUrl }, params, params.context);
     const { provider, model, costs } = params.context;
     await prisma.apiUsageLog.create({ data: { provider, model, inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
-      costUsd: (result.usage.inputTokens / 1000) * costs.costPer1kInput + (result.usage.outputTokens / 1000) * costs.costPer1kOutput,
+      costUsd: estimateModelCost(result.usage, costs),
       operation: 'preview-flights', durationMs: Date.now() - startedAt, error: result.failureReason ?? null } });
     if (result.failureReason || !result.prices.length) throw new Error('No verified price is available for the selected itinerary');
     return result.prices;
@@ -446,13 +452,13 @@ async function scrapeRoute(params: ScrapeRouteParams): Promise<PriceData[]> {
     maxDurationHours: params.maxDurationHours,
     preferredAirlines: airlines,
     timePreference: params.timePreference,
+    strictDepartureTime: params.strictDepartureTime ?? false,
     cabinClass,
   };
 
   const { provider, model, costs } = params.context;
 
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
+  let totalUsage = sumTokenUsage();
   let lastFailureReason: ExtractionFailureReason | undefined;
   let lastSource = 'google_flights';
   let hitLoadingShell = false;
@@ -488,23 +494,20 @@ async function scrapeRoute(params: ScrapeRouteParams): Promise<PriceData[]> {
         reasoningEffort: params.context.reasoningEffort,
         extractTimeoutSeconds: params.context.extractTimeoutSeconds,
         apiKey: params.context.apiKey,
+        credentials: params.context.credentials,
       }
     );
 
-    totalInputTokens += usage.inputTokens;
-    totalOutputTokens += usage.outputTokens;
+    totalUsage = sumTokenUsage(totalUsage, usage);
 
     if (!failureReason) {
-      const cost =
-        (totalInputTokens / 1000) * costs.costPer1kInput +
-        (totalOutputTokens / 1000) * costs.costPer1kOutput;
+      const cost = estimateModelCost(totalUsage, costs);
 
       await prisma.apiUsageLog.create({
         data: {
           provider,
           model,
-          inputTokens: totalInputTokens,
-          outputTokens: totalOutputTokens,
+          ...totalUsage,
           costUsd: cost,
           operation: 'preview-flights',
           durationMs: 0,
@@ -545,16 +548,13 @@ async function scrapeRoute(params: ScrapeRouteParams): Promise<PriceData[]> {
     }
   }
 
-  const totalCost =
-    (totalInputTokens / 1000) * costs.costPer1kInput +
-    (totalOutputTokens / 1000) * costs.costPer1kOutput;
+  const totalCost = estimateModelCost(totalUsage, costs);
 
   await prisma.apiUsageLog.create({
     data: {
       provider,
       model,
-      inputTokens: totalInputTokens,
-      outputTokens: totalOutputTokens,
+      ...totalUsage,
       costUsd: totalCost,
       operation: 'preview-flights',
       durationMs: 0,
@@ -610,17 +610,19 @@ export async function runPreview(
   if (!travel) return withPreviewTravelAdmission(() => runPreview(payload, options), options);
   const config = travel.config;
   const { origins, destinations, isOneWay } = validatePreviewPayload(payload, config?.previewMaxCombos ?? 24);
-  const { dateFrom, dateTo, maxPrice, maxStops, maxDurationHours, preferredAirlines, timePreference, cabinClass, tripType, currency: bodyCurrency } = payload;
+  const { dateFrom, dateTo, maxPrice, maxStops, maxDurationHours, preferredAirlines, timePreference, strictDepartureTime, cabinClass, tripType, currency: bodyCurrency } = payload;
   const currency: string | null = config?.defaultCurrency ?? bodyCurrency;
   const provider = config?.provider ?? 'anthropic';
   const model = config?.model ?? 'claude-haiku-4-5-20251001';
+  const credentials = CLI_PROVIDERS[provider] ? undefined : await resolveProviderCredentials(provider);
   const context: ExtractionContext = {
     provider,
     model,
     customBaseUrl: config?.customBaseUrl ?? null,
     reasoningEffort: config?.reasoningEffort as import('./scraper/cli-model-types').ReasoningSelection | undefined,
     extractTimeoutSeconds: config?.extractTimeoutSeconds ?? null,
-    apiKey: resolveApiKey(provider, config),
+    apiKey: await resolveApiKey(provider, credentials),
+    credentials,
     costs: getModelCosts(provider, model),
   };
   const datePairs = buildPreviewDatePairs(
@@ -667,7 +669,7 @@ export async function runPreview(
       cabinClass || 'economy',
       tripType || 'round_trip',
       currency,
-      { maxPrice, maxStops, maxDurationHours, preferredAirlines, timePreference },
+      { maxPrice, maxStops, maxDurationHours, preferredAirlines, timePreference, strictDepartureTime: strictDepartureTime ?? false },
     );
 
     try {
@@ -686,6 +688,7 @@ export async function runPreview(
         maxDurationHours,
         preferredAirlines,
         timePreference: timePreference || 'any',
+        strictDepartureTime: strictDepartureTime ?? false,
         currency,
         context,
         taskIndex,

@@ -2,15 +2,21 @@ import { createServer, type Server } from 'node:http';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { prisma } from '../prisma';
 import { notifyNewLows } from './run';
-import { deliverFlightAlerts } from './flights';
+import { deliverFlightAlerts, recordFlightAlert, recordFlightAlertInTransaction } from './flights';
 import { deliverHotelAlerts } from '../hotels/alerts';
 import { editHotelTracker } from '../hotels/store';
 import { runTravelAlertsSafely } from '../travel/schedule';
+import { prepareStoredConfig } from './channels/config';
+import type { Prisma } from '@/generated/prisma/client';
+import { carOfferFixture, carSearchFixture } from '@/test/car-fixtures';
+import { carAlertMessage } from '../cars/alerts';
+import { carJson } from '../cars/store';
+import { deliverCarAlerts } from '../cars/delivery';
 
 describe.skipIf(process.env.NOTIFICATION_INTEGRATION_TESTS !== '1')('flight and hotel delivery through PostgreSQL and local HTTP', () => {
-  let server: Server, base = '', owner = '', other = '', queryId = '', trackerId = '', cycle: Date;
+  let server: Server, base = '', owner = '', other = '', queryId = '', trackerId = '', carTrackerId = '', cycle: Date;
   let handle: (path: string) => Promise<number>;
-  const received: { path: string; data: { eventId: string; currentMin?: number } }[] = [];
+  const received: { path: string; data: { eventId: string; currentMin?: number }; gateway?: { account: string; phone?: string; groupId?: string; message: string }; apiKey?: string }[] = [];
   const channels: string[] = [];
   beforeAll(async () => {
     const url = new URL(process.env.DATABASE_URL ?? 'http://invalid');
@@ -19,7 +25,8 @@ describe.skipIf(process.env.NOTIFICATION_INTEGRATION_TESTS !== '1')('flight and 
     server = createServer((request, response) => {
       let body = ''; request.setEncoding('utf8'); request.on('data', part => { body += part; });
       request.on('end', () => {
-        received.push({ path: request.url!, data: JSON.parse(body).data });
+        const payload = JSON.parse(body);
+        received.push({ path: request.url!, data: payload.data, ...(request.headers['x-api-key'] ? { gateway: payload, apiKey: String(request.headers['x-api-key']) } : {}) });
         void handle(request.url!).then(status => { response.writeHead(status); response.end('Fixture response'); }, () => { response.writeHead(500); response.end('Fixture failure'); });
       });
     });
@@ -43,10 +50,13 @@ describe.skipIf(process.env.NOTIFICATION_INTEGRATION_TESTS !== '1')('flight and 
     await prisma.extractionConfig.upsert({ where: { id: 'singleton' }, create: {}, update: {} });
     await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { enabled: true, notifyMinDropAbs: 5, notifyMinDropPct: 0, cabinAlertBaselineCutoff: new Date(now - 120_000) } });
     trackerId = '';
+    carTrackerId = '';
   });
   afterEach(async () => {
+    vi.useRealTimers();
     await prisma.notificationChannel.deleteMany({ where: { id: { in: channels.splice(0) } } });
     await prisma.query.deleteMany({ where: { id: queryId } });
+    if (carTrackerId) await prisma.carTracker.deleteMany({ where: { id: carTrackerId } });
     await prisma.user.deleteMany({ where: { id: { in: [owner, other] } } });
     vi.unstubAllEnvs(); vi.restoreAllMocks();
   });
@@ -60,6 +70,85 @@ describe.skipIf(process.env.NOTIFICATION_INTEGRATION_TESTS !== '1')('flight and 
   }
   const event = () => prisma.travelAlertDelivery.findFirstOrThrow({ where: { queryId } });
   const retry = () => prisma.travelAlertDelivery.updateMany({ where: { queryId }, data: { nextAttemptAt: new Date(0) } });
+
+  it('delivers a legacy pinned flight event through departure day without rewriting its expiry or authority', async () => {
+    const query = await prisma.query.findUniqueOrThrow({ where: { id: queryId } });
+    const legacyExpiry = new Date(query.dateFrom);
+    legacyExpiry.setUTCHours(0, 0, 0, 0);
+    await prisma.query.update({ where: { id: queryId }, data: { expiresAt: legacyExpiry } });
+    const first = await channel('a'); await channel('b');
+    await recordFlightAlert(queryId, cycle);
+    await prisma.travelAlertDelivery.updateMany({ where: { queryId }, data: { deliveredIds: [first.id] } });
+    const before = await event();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(legacyExpiry.getTime() + 18 * 3_600_000));
+    await deliverFlightAlerts();
+    expect(received.map(row => row.path)).toEqual(['/b']);
+    expect(await event()).toMatchObject({ id: before.id, eventKey: before.eventKey, message: before.message,
+      pending: false, deliveredIds: expect.arrayContaining([first.id]), lastError: null });
+    expect((await prisma.query.findUniqueOrThrow({ where: { id: queryId } })).expiresAt).toEqual(legacyExpiry);
+  });
+
+  async function pendingAlert(kind: 'flight' | 'hotel' | 'car') {
+    if (kind === 'flight') {
+      await recordFlightAlert(queryId, cycle);
+      return { deliver: deliverFlightAlerts, read: event };
+    }
+    if (kind === 'hotel') {
+      const alert = await hotelEvent();
+      return { deliver: deliverHotelAlerts, read: () => prisma.hotelAlert.findUniqueOrThrow({ where: { id: alert.id } }) };
+    }
+    const tracker = await prisma.carTracker.create({ data: { userId: owner, label: 'Paused rental alert', currency: 'GBP', search: carJson(carSearchFixture()) } });
+    carTrackerId = tracker.id;
+    const message = carAlertMessage(tracker, carOfferFixture(), { currency: 'GBP', minor: 10000 }, {
+      target: true, low: false, state: { targetArmed: false, historicalLowMinor: 10000 },
+    });
+    const alert = await prisma.travelAlertDelivery.create({ data: { carTrackerId, eventKey: `car:pause:${carTrackerId}`, message: carJson(message) } });
+    return { deliver: deliverCarAlerts, read: () => prisma.travelAlertDelivery.findUniqueOrThrow({ where: { id: alert.id } }) };
+  }
+
+  it.each(['flight', 'hotel', 'car'] as const)('holds direct %s delivery while globally paused, then delivers the same alert', async kind => {
+    const alert = await pendingAlert(kind);
+    await channel('a');
+    const before = await alert.read();
+    await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { enabled: false } });
+    await alert.deliver();
+    expect(received).toEqual([]);
+    expect(await alert.read()).toEqual(before);
+    await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { enabled: true } });
+    await alert.deliver();
+    expect(received.map(row => row.path)).toEqual(['/a']);
+    expect(await alert.read()).toMatchObject({ id: before.id, pending: false });
+  });
+
+  it.each(['flight', 'hotel', 'car'] as const)('retains an accepted %s receipt when globally paused during transport', async kind => {
+    const alert = await pendingAlert(kind);
+    const first = await channel('a'); await channel('b');
+    handle = async () => {
+      await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { enabled: false } });
+      return 200;
+    };
+    await alert.deliver();
+    expect(received.map(row => row.path)).toEqual(['/a']);
+    expect(await alert.read()).toMatchObject({ pending: true, deliveredIds: [first.id] });
+    await alert.deliver();
+    expect(received.map(row => row.path)).toEqual(['/a']);
+    await prisma.extractionConfig.update({ where: { id: 'singleton' }, data: { enabled: true } });
+    handle = async () => 200;
+    await alert.deliver();
+    expect(received.map(row => row.path)).toEqual(['/a', '/b']);
+    expect(await alert.read()).toMatchObject({ pending: false, deliveredIds: expect.arrayContaining([first.id]) });
+  });
+  async function selectChannels(ids: string[], revision = 1) {
+    return prisma.queryNotificationPolicy.upsert({ where: { queryId }, create: { queryId, mode: 'selected', channelIds: ids, revision },
+      update: { mode: 'selected', channelIds: ids, revision } });
+  }
+  async function whatsapp(destinationType: 'phone' | 'group', destination: string) {
+    const id = `whatsapp-${crypto.randomUUID()}`; channels.push(id);
+    return prisma.notificationChannel.create({ data: { id, type: 'whatsapp', config: prepareStoredConfig('whatsapp', {
+      gatewayUrl: base, apiKey: 'fixture-gateway-key', account: 'fixture-account', destinationType, destination, locale: 'es',
+    }) as Prisma.InputJsonValue } });
+  }
   async function hotelEvent() {
     trackerId = (await prisma.hotelTracker.create({ data: { userId: owner, hotelName: 'Fixture hotel', search: {}, selection: {},
       options: { mode: 'best', targetPrice: 100, notifyLows: true, allowApproximateAlerts: false, scrapeInterval: 3 } } })).id;
@@ -79,6 +168,117 @@ describe.skipIf(process.env.NOTIFICATION_INTEGRATION_TESTS !== '1')('flight and 
     expect(received.map(row => row.data.currentMin)).toEqual([250, 250]);
     expect(new Set(received.map(row => row.data.eventId)).size).toBe(1);
     expect(await prisma.travelAlertDelivery.count({ where: { queryId } })).toBe(1);
+  });
+  it('sends only to selected channels without changing scrape criteria or history', async () => {
+    const selected = await channel('a'); await channel('b');
+    const before = await prisma.query.findUniqueOrThrow({ where: { id: queryId } });
+    await selectChannels([selected.id]);
+    await notifyNewLows([queryId], cycle);
+    expect(received.map(row => row.path)).toEqual(['/a']);
+    expect(await event()).toMatchObject({ pending: false, deliveredIds: [selected.id] });
+    expect((await prisma.query.findUniqueOrThrow({ where: { id: queryId } })).updatedAt).toEqual(before.updatedAt);
+    expect(await prisma.priceSnapshot.count({ where: { queryId } })).toBe(2);
+  });
+  it('retains separate WhatsApp receipts while a failed group retries after an accepted phone', async () => {
+    const phone = await whatsapp('phone', '+573001234567'), group = await whatsapp('group', 'fixture@g.us');
+    await selectChannels([phone.id, group.id]);
+    handle = async path => path.includes('/groups/') ? 503 : 200;
+    await notifyNewLows([queryId], cycle);
+    expect(await event()).toMatchObject({ pending: true, deliveredIds: [phone.id] });
+    const initial = received.map(row => ({ path: row.path, gateway: row.gateway, apiKey: row.apiKey }));
+    expect(initial).toEqual(expect.arrayContaining([
+      { path: '/api/messages/send', gateway: { account: 'fixture-account', phone: '+573001234567', message: expect.stringContaining('Nuevo mínimo') }, apiKey: 'fixture-gateway-key' },
+      { path: '/api/groups/send-message', gateway: { account: 'fixture-account', groupId: 'fixture@g.us', message: expect.stringContaining('USD') }, apiKey: 'fixture-gateway-key' },
+    ]));
+    expect(received.every(row => !row.gateway?.message.includes('/q/'))).toBe(true);
+    handle = async () => 200; await retry(); await deliverFlightAlerts();
+    expect(received.filter(row => row.gateway?.phone).length).toBe(1);
+    expect(received.filter(row => row.gateway?.groupId).length).toBe(2);
+    expect(await event()).toMatchObject({ pending: false, deliveredIds: expect.arrayContaining([phone.id, group.id]) });
+    const stored = await prisma.notificationChannel.findUniqueOrThrow({ where: { id: phone.id } });
+    expect(JSON.stringify(stored.config)).not.toContain('fixture-gateway-key');
+    expect(JSON.stringify(stored.config)).not.toContain('+573001234567');
+  });
+  it('revokes a pending WhatsApp alert when its encrypted destination changes', async () => {
+    const phone = await whatsapp('phone', '+573001234567'); await selectChannels([phone.id]);
+    await recordFlightAlert(queryId, cycle);
+    await prisma.notificationChannel.update({ where: { id: phone.id }, data: { config: prepareStoredConfig('whatsapp', {
+      gatewayUrl: base, apiKey: 'fixture-gateway-key', account: 'fixture-account', destination: '+573001234568',
+    }) as Prisma.InputJsonValue } });
+    await deliverFlightAlerts();
+    expect(received).toEqual([]);
+    expect(await event()).toMatchObject({ pending: false, deliveredIds: [] });
+  });
+  it('waits for a disabled selected channel and retries it without resending acknowledged channels', async () => {
+    const good = await channel('a'), disabled = await channel('b');
+    await prisma.notificationChannel.update({ where: { id: disabled.id }, data: { enabled: false } });
+    await selectChannels([good.id, disabled.id]);
+    await notifyNewLows([queryId], cycle);
+    expect(await event()).toMatchObject({ pending: true, deliveredIds: [good.id], lastError: expect.stringMatching(/Waiting/) });
+    await prisma.notificationChannel.update({ where: { id: disabled.id }, data: { enabled: true } });
+    await retry(); await deliverFlightAlerts();
+    expect(received.map(row => row.path)).toEqual(['/a', '/b']);
+    expect(await event()).toMatchObject({ pending: false, deliveredIds: expect.arrayContaining([good.id, disabled.id]) });
+  });
+  it('mutes selected-empty trackers without creating a recipient-free outbox event', async () => {
+    await channel('a'); await selectChannels([]);
+    await notifyNewLows([queryId], cycle);
+    expect(received).toEqual([]);
+    expect(await prisma.travelAlertDelivery.count({ where: { queryId } })).toBe(0);
+  });
+  it('cancels a captured event when subscription recipients change before delivery', async () => {
+    const a = await channel('a'), b = await channel('b');
+    await selectChannels([a.id]); await recordFlightAlert(queryId, cycle);
+    await selectChannels([b.id], 2); await deliverFlightAlerts();
+    expect(received).toEqual([]);
+    expect(await event()).toMatchObject({ pending: false, deliveredIds: [] });
+  });
+  it.each(['config', 'owner', 'removed'] as const)('cancels a selected recipient after its %s changes', async change => {
+    const selected = await channel('a'); await selectChannels([selected.id]); await recordFlightAlert(queryId, cycle);
+    if (change === 'removed') await prisma.notificationChannel.delete({ where: { id: selected.id } });
+    else await prisma.notificationChannel.update({ where: { id: selected.id }, data: change === 'owner' ? { userId: other } : { config: { url: `${base}/replacement` } } });
+    await deliverFlightAlerts();
+    expect(received).toEqual([]);
+    expect(await event()).toMatchObject({ pending: false, deliveredIds: [] });
+  });
+  it('retains observations when a selected channel disappeared before detection', async () => {
+    const selected = await channel('a'); await selectChannels([selected.id]);
+    await prisma.notificationChannel.delete({ where: { id: selected.id } });
+    await prisma.$transaction(async tx => {
+      await tx.priceSnapshot.create({ data: { queryId, travelDate: new Date(Date.now() + 30 * 86_400_000), price: 200, airline: 'Fixture Air', currency: 'USD' } });
+      await recordFlightAlertInTransaction(tx, queryId, cycle);
+    });
+    await deliverFlightAlerts();
+    expect(await prisma.priceSnapshot.count({ where: { queryId } })).toBe(3);
+    expect(received).toEqual([]);
+    expect(await event()).toMatchObject({ pending: false });
+  });
+  it('stops sending and acknowledging when subscriptions change during transport', async () => {
+    const a = await channel('a'), b = await channel('b'); await selectChannels([a.id, b.id]);
+    handle = async () => { await selectChannels([], 2); return 200; };
+    await notifyNewLows([queryId], cycle);
+    expect(received.map(row => row.path)).toEqual(['/a']);
+    expect(await event()).toMatchObject({ pending: true, deliveredIds: [] });
+    await prisma.travelAlertDelivery.updateMany({ where: { queryId }, data: { claimExpiresAt: new Date(0) } });
+    await retry(); await deliverFlightAlerts();
+    expect(await event()).toMatchObject({ pending: false });
+    expect(received.map(row => row.path)).toEqual(['/a']);
+  });
+  it('preserves household delivery for a legacy event without routing metadata', async () => {
+    await channel('a'); await recordFlightAlert(queryId, cycle);
+    const row = await event();
+    await prisma.$executeRaw`UPDATE "TravelAlertDelivery" SET message = message - 'notificationRouting' WHERE id = ${row.id}`;
+    await deliverFlightAlerts();
+    expect(received.map(row => row.path)).toEqual(['/a']);
+    expect(await event()).toMatchObject({ pending: false });
+  });
+  it('cancels malformed routing instead of sending to household channels', async () => {
+    await channel('a'); await recordFlightAlert(queryId, cycle);
+    const row = await event();
+    await prisma.$executeRaw`UPDATE "TravelAlertDelivery" SET message = jsonb_set(message, '{notificationRouting}', 'null'::jsonb) WHERE id = ${row.id}`;
+    await deliverFlightAlerts();
+    expect(received).toEqual([]);
+    expect(await event()).toMatchObject({ pending: false });
   });
   it('retains successful channel receipts when another channel retries without another scrape', async () => {
     const good = await channel('a'); await channel('b');

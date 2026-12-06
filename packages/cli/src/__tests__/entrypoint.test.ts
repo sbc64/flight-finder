@@ -65,10 +65,44 @@ describe('flight CLI entrypoint alongside hotel and car commands', () => {
     expect(result.stderr).toContain('--view');
   });
 
-  it('validates account recovery arguments instead of printing general help', async () => {
-    const result = await runCli(['--reset-password', 'someone']);
+  it('validates local access commands before opening the database', async () => {
+    const result = await runCli(['access', 'setup', 'extra']);
     expect(result.code).toBe(1);
-    expect(result.stderr).toContain('--new-password');
+    expect(result.stderr).toContain('access setup');
+    expect(result.stdout).toBe('');
+  });
+
+  it.each(['claim', 'recover'])('does not expose %s as a private access command', async (operation) => {
+    const result = await runCli(['access', operation]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Use access');
+    expect(result.stderr).toContain('setup');
+    expect(result.stdout).toBe('');
+  });
+
+  it.each([[], ['https://finder.example/path'], ['https://user:secret@finder.example'], ['https://*.example'], ['https://finder.example', 'extra']].map(args => ({ args })))('rejects invalid origin configuration before accessing the database: $args', async ({ args }) => {
+    const result = await runCli(['access', 'origin', ...args]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/origin|Origin/);
+    expect(result.stderr).not.toContain('secret');
+    expect(result.stderr).not.toContain('Prisma');
+    expect(result.stdout).toBe('');
+  });
+
+  it('reports local access database failures without exposing credentials', async () => {
+    const result = await runCli(['access', 'list']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Error:');
+    expect(result.stderr).not.toContain('Cannot find module');
+    expect(result.stdout).toBe('');
+  });
+
+  it('rejects arguments to read-only origin inspection before database access', async () => {
+    const result = await runCli(['access', 'origins', 'extra']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('without arguments');
+    expect(result.stderr).not.toContain('Prisma');
+    expect(result.stdout).toBe('');
   });
 
   it('reports a JSON database error from the flight handler', async () => {

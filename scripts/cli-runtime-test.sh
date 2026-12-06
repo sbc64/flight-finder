@@ -70,6 +70,9 @@ SHIM_PREAMBLE='record_call() {
   else
     printf "%s\n" "$bin" >> "$RECORD_FILE"
   fi
+  if [[ " $* " == *" access list "* ]]; then
+    printf "%s\n" "{\"principals\": [{\"role\": \"owner\"}]}"
+  fi
 }'
 
 write_docker_shim() {
@@ -533,17 +536,18 @@ test_tui_preserves_multi_word_arg_boundaries() {
 # Test cases — cmd_update (issue #72 v1)
 # ---------------------------------------------------------------------------
 
-test_update_pulls_then_force_recreates_web() {
+test_update_rejects_unvalidated_bundle() {
   for rt in docker_v2 docker_v1 podman_native podman_delegated podman_pc; do
     setup_runtime "$rt"
-    run_cli update
+    EXPECT_NONZERO=1 run_cli update
     LAST_RUNTIME="$rt"; LAST_CMD="update"
-    assert_recorded "update pulls web" \
-      ' pull web'
-    assert_recorded "update brings up db/redis with --no-recreate" \
-      ' up -d --no-recreate db redis'
-    assert_recorded "update force-recreates web (#72 v1)" \
-      ' up -d --force-recreate --no-deps --remove-orphans web'
+    if [ "$LAST_EXIT" -ne 0 ]; then
+      pass "update rejects the unsupported downloaded CLI"
+    else
+      fail "update accepted an unvalidated updater bundle"
+    fi
+    assert_not_recorded "invalid update leaves running services unchanged" \
+      ' (pull|build|up|stop|run) '
   done
 }
 
@@ -839,59 +843,32 @@ test_run_cli_captures_exit() {
 }
 
 # ---------------------------------------------------------------------------
-# Test cases — cmd_reset_password / cmd_disable_accounts (issue #102)
+# Local shared password reset
 # ---------------------------------------------------------------------------
 
-test_reset_password_execs_with_credentials() {
+test_parse_uses_one_off_packaged_execution() {
   for rt in docker_v2 docker_v1 podman_native podman_delegated podman_pc; do
     setup_runtime "$rt"
-    run_cli reset-password garry secretpass123
-    LAST_RUNTIME="$rt"; LAST_CMD="reset-password"
-    case "$rt" in
-      docker_v2)        assert_recorded "reset-password -> docker compose exec -i web --reset-password garry --new-password" \
-        '^docker compose -f docker-compose.yml exec -i web flight-finder-tui --reset-password garry --new-password secretpass123$' ;;
-      docker_v1)        assert_recorded "reset-password -> docker-compose exec -i web --reset-password garry --new-password" \
-        '^docker-compose -f docker-compose.yml exec -i web flight-finder-tui --reset-password garry --new-password secretpass123$' ;;
-      podman_native)    assert_recorded "reset-password -> podman compose exec -i web --reset-password garry --new-password" \
-        '^podman compose -f docker-compose.yml exec -i web flight-finder-tui --reset-password garry --new-password secretpass123$' ;;
-      podman_delegated) assert_recorded "reset-password -> podman-compose exec -T web (delegated #96)" \
-        '^podman-compose -f docker-compose.yml exec -T web flight-finder-tui --reset-password garry --new-password secretpass123$' ;;
-      podman_pc)        assert_recorded "reset-password -> podman-compose exec -T web (#72)" \
-        '^podman-compose -f docker-compose.yml exec -T web flight-finder-tui --reset-password garry --new-password secretpass123$' ;;
-    esac
-    assert_not_recorded "reset-password never sends -it/-i to podman-compose" \
-      'podman-compose .* exec [^ ]*(-it|-i ) '
+    FLIGHT_FINDER_SESSION=fixture-session FLIGHT_FINDER_TOKEN=fixture-device run_cli parse --mode async --json "JFK to LAX Friday"
+    LAST_RUNTIME="$rt"; LAST_CMD="parse"
+    assert_recorded "parse launches the packaged CLI without a running web worker" \
+      'run --rm --no-deps -e FLIGHT_FINDER_SESSION -e FLIGHT_FINDER_TOKEN --entrypoint node web /app/packages/cli/dist/index.js parse --mode async --json JFK\\ to\\ LAX\\ Friday'
+    assert_not_recorded "parse preserves credential values outside process arguments" \
+      'fixture-session|fixture-device'
+    assert_not_recorded "parse needs no local web health prerequisite or automatic service start" \
+      '/api/health| up -d'
   done
 }
 
-test_reset_password_requires_both_args() {
-  # Missing password must abort before any container exec.
-  setup_runtime docker_v2
-  EXPECT_NONZERO=1 run_cli reset-password garry
-  unset EXPECT_NONZERO
-  assert_not_recorded "reset-password with no password never execs the container" \
-    'exec .* web flight-finder-tui --reset-password'
-}
-
-test_disable_accounts_execs() {
+test_access_reset_uses_local_operator() {
   for rt in docker_v2 docker_v1 podman_native podman_delegated podman_pc; do
     setup_runtime "$rt"
-    run_cli disable-accounts
-    LAST_RUNTIME="$rt"; LAST_CMD="disable-accounts"
-    case "$rt" in
-      docker_v2)        assert_recorded "disable-accounts -> docker compose exec -i web --disable-accounts" \
-        '^docker compose -f docker-compose.yml exec -i web flight-finder-tui --disable-accounts$' ;;
-      docker_v1)        assert_recorded "disable-accounts -> docker-compose exec -i web --disable-accounts" \
-        '^docker-compose -f docker-compose.yml exec -i web flight-finder-tui --disable-accounts$' ;;
-      podman_native)    assert_recorded "disable-accounts -> podman compose exec -i web --disable-accounts" \
-        '^podman compose -f docker-compose.yml exec -i web flight-finder-tui --disable-accounts$' ;;
-      podman_delegated) assert_recorded "disable-accounts -> podman-compose exec -T web (delegated #96)" \
-        '^podman-compose -f docker-compose.yml exec -T web flight-finder-tui --disable-accounts$' ;;
-      podman_pc)        assert_recorded "disable-accounts -> podman-compose exec -T web (#72)" \
-        '^podman-compose -f docker-compose.yml exec -T web flight-finder-tui --disable-accounts$' ;;
-    esac
-    assert_not_recorded "disable-accounts never sends -it/-i to podman-compose" \
-      'podman-compose .* exec [^ ]*(-it|-i ) '
+    run_cli access reset
+    LAST_RUNTIME="$rt"; LAST_CMD="access reset"
+    assert_recorded "access reset runs the local operator command" \
+      'run --rm --no-deps --entrypoint node web /app/packages/cli/dist/index.js access reset$'
+    assert_not_recorded "access reset never passes a password in process arguments" \
+      'reset-password|secretpass123'
   done
 }
 
@@ -917,7 +894,7 @@ test_tui_list_podman_pc
 test_tui_headless_podman_delegated
 test_tui_list_podman_delegated
 test_tui_preserves_multi_word_arg_boundaries
-test_update_pulls_then_force_recreates_web
+test_update_rejects_unvalidated_bundle
 test_start_calls_up_dash_d
 test_logs_calls_dc_logs_f_web
 test_no_arg_runs_full_foreground_pipeline
@@ -947,9 +924,8 @@ test_vpn_compose_excluded_when_empty_value
 test_vpn_compose_included_when_enabled
 test_missing_helper_fails_loudly
 test_run_cli_captures_exit
-test_reset_password_execs_with_credentials
-test_reset_password_requires_both_args
-test_disable_accounts_execs
+test_access_reset_uses_local_operator
+test_parse_uses_one_off_packaged_execution
 
 echo ""
 printf "${BOLD}Results: ${GREEN}%d passed${RESET}, ${RED}%d failed${RESET}\n" "$PASS" "$FAIL"

@@ -1,7 +1,10 @@
-import { EXTRACTION_PROVIDERS, CLI_PROVIDERS, LOCAL_PROVIDERS, resolveApiKey, type ExtractionUsage } from './ai-registry';
+import { EXTRACTION_PROVIDERS, CLI_PROVIDERS, LOCAL_PROVIDERS, resolveApiKey, resolveProviderCredentials, type ExtractionUsage } from './ai-registry';
+import type { CredentialValues } from 'thesidedoor-core/ai';
+import { sumTokenUsage, usageFromGenerationError } from 'thesidedoor-core/ai/usage';
 import { MAX_PRICE_VALUE } from '@/lib/limits';
 import { prisma } from '@/lib/prisma';
-import { coerceLayovers, parseDurationToMinutes, type Layover } from './duration';
+import { coerceLayovers, type Layover } from './duration';
+import { filterSnapshotsByTrackerFilters } from '../snapshot-filters';
 import type { NavigationSource } from './navigate';
 import { acquireProviderToken } from './rate-limit';
 
@@ -27,6 +30,7 @@ export interface QueryFilters {
   maxDurationHours: number | null;
   preferredAirlines: string[];
   timePreference: string;
+  strictDepartureTime?: boolean;
   cabinClass: string;
 }
 
@@ -81,7 +85,10 @@ function buildSystemPrompt(filters: QueryFilters, maxResults: number, source: Na
       evening: 'departing after 6:00 PM',
       redeye: 'departing after 10:00 PM (red-eye flights)',
     };
-    filterRules.push(`- Prefer flights ${timeMap[filters.timePreference] ?? ''}`);
+    const strictTime = filters.timePreference === 'redeye' ? 'departing at or after 10:00 PM (red-eye flights)' : timeMap[filters.timePreference];
+    filterRules.push(filters.strictDepartureTime
+      ? `- ONLY include flights ${strictTime ?? ''}. Use the outbound airport's local departure time. Exclude unknown departure times.`
+      : `- Prefer flights ${timeMap[filters.timePreference] ?? ''}`);
   }
   if (filters.cabinClass && filters.cabinClass !== 'economy') {
     const cabinLabel: Record<string, string> = {
@@ -412,6 +419,7 @@ function normalizeEntry(entry: unknown, travelDateFallback: string, currency: st
  * DB on every attempt. Issue 65 audit finding A4.
  */
 export interface ExtractionConfigOverride {
+  credentials?: CredentialValues;
   reasoningEffort?: import('./cli-model-types').ReasoningSelection;
   provider: string;
   model: string;
@@ -436,7 +444,7 @@ export async function extractPrices(
 ): Promise<ExtractionResult> {
   if (!resultsFound) {
     console.log(`[extract] skipped — page did not load results (source=${source})`);
-    return { prices: [], usage: { inputTokens: 0, outputTokens: 0 }, failureReason: 'page_not_loaded' };
+    return { prices: [], usage: sumTokenUsage(), failureReason: 'page_not_loaded' };
   }
 
   // When the caller already resolved the config (eg. preview-runner hoists
@@ -468,16 +476,13 @@ export async function extractPrices(
 
   const isCliProvider = provider in CLI_PROVIDERS;
   const isLocalProvider = LOCAL_PROVIDERS.has(provider);
+  const credentials = isCliProvider ? undefined : configOverride?.credentials ?? (configOverride?.apiKey !== undefined ? undefined : await resolveProviderCredentials(provider));
   const hasLocalEndpoint =
-    (provider === 'openai' && (config?.customBaseUrl || process.env.OPENAI_BASE_URL)) ||
+    (provider === 'openai' && (config?.customBaseUrl || typeof credentials?.baseUrl === 'string')) ||
     isLocalProvider;
-  // Override path may carry a pre-resolved key (preview-runner decrypts once);
-  // otherwise (or when the override omits it) resolve from the DB-stored key,
-  // falling back to the env var (#149). dbConfig is null on the override path,
-  // so resolveApiKey there yields the env var.
-  const apiKey = isCliProvider ? '' : (configOverride?.apiKey || resolveApiKey(provider, dbConfig));
+  const apiKey = isCliProvider ? '' : configOverride?.apiKey ?? await resolveApiKey(provider, credentials);
   if (!apiKey && !isCliProvider && !hasLocalEndpoint) {
-    throw new Error(`Missing API key: ${providerConfig.envKey}`);
+    throw new Error(`Missing saved credential for ${providerConfig.displayName}`);
   }
 
   const safeHtml = sanitizeScrapedHtml(html);
@@ -503,6 +508,7 @@ ${UNTRUSTED_CLOSE}`;
   let result;
   try {
     result = await providerConfig.extract(apiKey, model, systemPrompt, userPrompt, {
+      credentials,
       baseUrl: config?.customBaseUrl ?? undefined,
       reasoningEffort: config?.reasoningEffort as import('./cli-model-types').ReasoningSelection | undefined,
       // Honour the admin configured timeout from the DB when set; otherwise
@@ -514,7 +520,7 @@ ${UNTRUSTED_CLOSE}`;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[extract] FAIL llm_error provider=${provider} model=${model} err=${msg}`);
-    return { prices: [], usage: { inputTokens: 0, outputTokens: 0 }, failureReason: 'llm_error' };
+    return { prices: [], usage: usageFromGenerationError(err), failureReason: 'llm_error' };
   }
 
   const parsed = extractJsonArray(result.content);
@@ -549,21 +555,13 @@ ${UNTRUSTED_CLOSE}`;
     return { prices: [], usage: result.usage, failureReason: 'all_filtered_out' };
   }
 
-  // Apply server side duration filter. The LLM extracts the duration string
-  // (e.g. "11h 20m") and we parse it deterministically here so the filter is
-  // testable without the LLM and consistent across providers.
-  const durationFiltered = filters.maxDurationHours
-    ? validPrices.filter((p) => {
-        const minutes = parseDurationToMinutes(p.duration);
-        return minutes === null || minutes <= filters.maxDurationHours! * 60;
-      })
-    : validPrices;
+  const criteriaFiltered = filterSnapshotsByTrackerFilters(validPrices, filters);
 
-  if (durationFiltered.length === 0) {
-    console.log(`[extract] FAIL all_filtered_out — duration filter (max ${filters.maxDurationHours}h) removed all ${validPrices.length} flights`);
+  if (criteriaFiltered.length === 0) {
+    console.log(`[extract] FAIL all_filtered_out: tracker criteria removed all ${validPrices.length} flights`);
     return { prices: [], usage: result.usage, failureReason: 'all_filtered_out' };
   }
 
-  console.log(`[extract] OK — ${durationFiltered.length} flights extracted (cheapest: $${durationFiltered[0]?.price})`);
-  return { prices: durationFiltered, usage: result.usage };
+  console.log(`[extract] OK: ${criteriaFiltered.length} flights extracted (cheapest: $${criteriaFiltered[0]?.price})`);
+  return { prices: criteriaFiltered, usage: result.usage };
 }

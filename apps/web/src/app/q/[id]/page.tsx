@@ -2,7 +2,8 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { getTranslations } from 'next-intl/server';
 import { prisma } from '@/lib/prisma';
-import { ACTUAL_FLIGHT_FARE_WHERE } from '@/lib/flight-pricing';
+import { trackerExpiry, flightRefreshTarget } from '@/lib/criteria/flight-expiry';
+import { ACTUAL_FLIGHT_FARE_WHERE, latestFlightObservations, flightComparisonCurrency, lowestFlightFare, availableFlightFares } from '@/lib/flight-pricing';
 import { PriceChart } from '@/components/PriceChart';
 import { BestPrice } from '@/components/BestPrice';
 import { PriceHistory } from '@/components/PriceHistory';
@@ -19,6 +20,8 @@ import { StackedSortControls, type StackedItem } from '@/components/StackedSortC
 import { ScrapeStatusDot } from '@/components/ScrapeStatusDot';
 import { ForceScrapeButton } from '@/components/ForceScrapeButton';
 import { TrackerFilters } from '@/components/TrackerFilters';
+import { TrackerNotifications } from '@/components/notifications/TrackerNotifications';
+import { TrackerPriceRules } from '@/components/notifications/TrackerPriceRules';
 import { aggregateScrapeStatus } from '@/lib/scrape-status';
 import { canManageQueryWithoutToken } from '@/lib/query-auth';
 import { filterSnapshotsByTrackerFilters } from '@/lib/snapshot-filters';
@@ -67,7 +70,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 function formatDate(d: Date): string {
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 }
 
 function daysUntil(d: Date): number {
@@ -108,11 +111,13 @@ interface QueryWithSnapshots {
     flexibility: number;
     tripType: string;
     active: boolean;
+    isSeed: boolean;
     maxPrice: number | null;
     maxStops: number | null;
     maxDurationHours: number | null;
     preferredAirlines: string[];
     timePreference: string;
+    strictDepartureTime: boolean;
     cabinClass: string;
     expiresAt: Date;
     createdAt: Date;
@@ -134,19 +139,23 @@ interface QueryWithSnapshots {
   }>;
   lastRun: { startedAt: Date; status: string; error: string | null } | null;
   globalScrapeInterval: number;
+  canEdit: boolean;
 }
 
 type Translator = Awaited<ReturnType<typeof getTranslations>>;
 
-function renderRouteBlock(qData: QueryWithSnapshots, isMultiRoute: boolean, t: Translator) {
+function renderRouteBlock(qData: QueryWithSnapshots, isMultiRoute: boolean, t: Translator, comparisonCurrency: string | null) {
   const isRoundTrip = qData.query.tripType === 'round_trip';
   const hasDistinctReturn = qData.query.dateFrom.getTime() < qData.query.dateTo.getTime();
   const dateLabel = isRoundTrip && hasDistinctReturn
     ? `${formatDate(qData.query.dateFrom)} → ${formatDate(qData.query.dateTo)}`
     : formatDate(qData.query.dateFrom);
+  const currentSnapshots = filterSnapshotsByTrackerFilters(
+    availableFlightFares(latestFlightObservations(qData.allSnapshots, qData.query), comparisonCurrency), qData.query,
+  );
 
   return (
-    <div key={qData.query.id} className={styles.routeBlock}>
+    <section key={qData.query.id} className={styles.routeBlock} aria-label={`${t('routeName', { origin: qData.query.originName, destination: qData.query.destinationName })} ${dateLabel}`}>
       {isMultiRoute && (
         <div className={styles.routeBlockHeader}>
           <span className={styles.routeBlockCode}>{qData.query.origin}</span>
@@ -159,8 +168,11 @@ function renderRouteBlock(qData: QueryWithSnapshots, isMultiRoute: boolean, t: T
         </div>
       )}
 
+      <TrackerNotifications queryId={qData.query.id} canEdit={qData.canEdit} />
+      <TrackerPriceRules queryId={qData.query.id} canEdit={qData.canEdit} />
       <section className={styles.chart}>
         <PriceChart
+          trackerId={qData.query.id}
           snapshots={qData.snapshots}
           allSnapshots={qData.allSnapshots}
           editEvents={qData.editEvents}
@@ -178,54 +190,31 @@ function renderRouteBlock(qData: QueryWithSnapshots, isMultiRoute: boolean, t: T
       </section>
 
       <section className={styles.best}>
-        <BestPrice snapshots={qData.snapshots} />
+        <BestPrice snapshots={qData.allSnapshots} currency={comparisonCurrency} filters={qData.query} route={qData.query} />
       </section>
 
       <section className={styles.history}>
-        <PriceHistory snapshots={qData.snapshots} />
+        <PriceHistory snapshots={qData.snapshots} trackerId={qData.query.id} />
       </section>
 
       <section className={styles.calendar}>
-        <PriceCalendar snapshots={qData.snapshots} currency={qData.query.currency ?? 'USD'} />
+        <PriceCalendar snapshots={currentSnapshots} currency={comparisonCurrency ?? 'USD'} />
       </section>
-    </div>
+    </section>
   );
 }
 
-/**
- * "Current price" per sibling = the lowest latest-scrape price across the
- * distinct flights that were scraped for this route. We group snapshots by
- * `flightId ?? airline`, keep the most recent `scrapedAt` per group, then
- * take the minimum across those latest snapshots. Sold-out flights are
- * excluded so the price sort can't rank a row by an unavailable fare
- * (matches the bookable filter used in BestPrice). Returns null when the
- * row has no available snapshots so the sort dropdown can push it to the
- * bottom in "lowest price first" mode.
- */
-function currentPriceForSibling(qData: QueryWithSnapshots): number | null {
-  if (qData.snapshots.length === 0) return null;
-  const latestByGroup = new Map<string, { price: number; scrapedAt: string; status: string }>();
-  for (const s of qData.snapshots) {
-    const key = s.flightId ?? s.airline;
-    const existing = latestByGroup.get(key);
-    if (!existing || s.scrapedAt > existing.scrapedAt) {
-      latestByGroup.set(key, { price: s.price, scrapedAt: s.scrapedAt, status: s.status });
-    }
-  }
-  let min = Number.POSITIVE_INFINITY;
-  for (const v of latestByGroup.values()) {
-    if (v.status === 'sold_out') continue;
-    if (v.price < min) min = v.price;
-  }
-  return Number.isFinite(min) ? min : null;
+function currentPriceForSibling(qData: QueryWithSnapshots, currency: string | null): number | null {
+  const latest = latestFlightObservations(qData.allSnapshots, qData.query);
+  return lowestFlightFare(filterSnapshotsByTrackerFilters(latest, qData.query), currency)?.price ?? null;
 }
 
-function buildStackedItem(qData: QueryWithSnapshots, t: Translator): StackedItem {
+function buildStackedItem(qData: QueryWithSnapshots, t: Translator, currency: string | null): StackedItem {
   return {
     key: qData.query.id,
     outboundDate: qData.query.dateFrom.toISOString().slice(0, 10),
-    currentPrice: currentPriceForSibling(qData),
-    node: renderRouteBlock(qData, true, t),
+    currentPrice: currentPriceForSibling(qData, currency),
+    node: renderRouteBlock(qData, true, t, currency),
   };
 }
 
@@ -287,7 +276,7 @@ async function loadQueryWithSnapshots(id: string): Promise<QueryWithSnapshots | 
   }));
 
   return {
-    query,
+    query: { ...query, expiresAt: trackerExpiry(query) },
     snapshots: filterSnapshotsByTrackerFilters(allSnapshots, query),
     allSnapshots,
     editEvents: editEventsDesc.slice().reverse().map((event) => ({
@@ -297,6 +286,7 @@ async function loadQueryWithSnapshots(id: string): Promise<QueryWithSnapshots | 
     })),
     lastRun,
     globalScrapeInterval: globalConfig?.scrapeInterval ?? 3,
+    canEdit: await canManageQueryWithoutToken(query),
   };
 }
 
@@ -356,6 +346,9 @@ export default async function ChartPage({ params }: Props) {
   }
 
   const isMultiRoute = allQueries.length > 1;
+  const comparisonCurrency = flightComparisonCurrency(
+    allQueries.flatMap(data => latestFlightObservations(data.allSnapshots, data.query)), primary.query.currency,
+  ) ?? flightComparisonCurrency(allQueries.flatMap(data => data.allSnapshots), primary.query.currency);
   // Expiry and the page-level date bubble both span the whole group. Each
   // sibling in a flex group stores a single pinned date (dateFrom == dateTo),
   // so reading the primary alone would show "Nov 7 - Nov 7" for a window
@@ -368,7 +361,8 @@ export default async function ChartPage({ params }: Props) {
   const { dateFrom: groupDateFrom, dateTo: groupDateTo } = groupDateRange(
     allQueries.map((q) => q.query),
   );
-  const expired = allQueries.every((q) => now > q.query.expiresAt.getTime());
+  const expired = allQueries.every((q) => now >= q.query.expiresAt.getTime());
+  const refreshId = flightRefreshTarget(allQueries.map(q => q.query), new Date(now));
   const daysLeft = daysUntil(groupExpiresAt);
   const scrapeAggregate = aggregateScrapeStatus(
     allQueries.map((q) => ({
@@ -478,8 +472,8 @@ export default async function ChartPage({ params }: Props) {
           </p>
           {!expired && (
             <>
-              {primary.query.active && (
-                <ForceScrapeButton queryId={id} ariaLabel={t('refreshNow')} />
+              {refreshId && (
+                <ForceScrapeButton queryId={refreshId} ariaLabel={t('refreshNow')} />
               )}
               <ScrapeInterval queryId={id} currentInterval={primary.query.scrapeInterval} canEdit={canEdit} />
               <TrackerFilters
@@ -489,6 +483,8 @@ export default async function ChartPage({ params }: Props) {
                   maxStops: primary.query.maxStops,
                   maxDurationHours: primary.query.maxDurationHours,
                   preferredAirlines: primary.query.preferredAirlines,
+                  timePreference: primary.query.timePreference,
+                  strictDepartureTime: primary.query.strictDepartureTime,
                 }}
                 canEdit={canEdit}
               />
@@ -512,9 +508,9 @@ export default async function ChartPage({ params }: Props) {
       ) : null}
 
       {isMultiRoute ? (
-        <StackedSortControls items={allQueries.map((q) => buildStackedItem(q, t))} />
+        <StackedSortControls items={allQueries.map((q) => buildStackedItem(q, t, comparisonCurrency))} />
       ) : (
-        renderRouteBlock(primary, false, t)
+        renderRouteBlock(primary, false, t, comparisonCurrency)
       )}
 
       <Footer />

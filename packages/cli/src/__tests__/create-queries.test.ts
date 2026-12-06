@@ -50,9 +50,37 @@ const baseRoute = {
 };
 
 describe('createTrackedQueries', () => {
+  it.each(['one_way', 'round_trip'] as const)('tracks a pinned %s through its departure day', async tripType => {
+    await createTrackedQueries({ ...baseParsed, tripType, dateTo: '2026-11-20', flexibility: 3 }, 'track flight', [{ route: baseRoute, flights: [] }]);
+    expect(mockQueryCreate.mock.calls[0]?.[0].data.expiresAt).toEqual(new Date('2026-11-08'));
+  });
+
+  it('gives each outbound date its own expiry within a tracker group', async () => {
+    await createTrackedQueries(baseParsed, 'track flight dates', [
+      { route: baseRoute, flights: [] },
+      { route: { ...baseRoute, date: '2026-11-09' }, flights: [] },
+    ]);
+    expect(mockQueryCreate.mock.calls.map(call => call[0].data.expiresAt)).toEqual([
+      new Date('2026-11-08'), new Date('2026-11-10'),
+    ]);
+  });
+
   beforeEach(() => {
     mockQueryCreate.mockClear();
     mockSnapshotCreateMany.mockClear();
+  });
+
+  it('preserves explicit departure criteria, duration cap and selected flight identity', async () => {
+    const flight = { travelDate: '2026-11-07', price: 431, currency: 'EUR', airline: 'Delta', bookingUrl: 'https://delta.com', stops: 0, duration: '2h', layovers: null, departureTime: '09:00', arrivalTime: '11:00', seatsLeft: null, flightNumber: 'DL 345' };
+    await createTrackedQueries({ ...baseParsed, timePreference: 'morning', strictDepartureTime: true, maxDurationHours: 4 }, 'morning flight', [{ route: baseRoute, flights: [flight] }]);
+    expect(mockQueryCreate.mock.calls[0]?.[0].data).toMatchObject({ timePreference: 'morning', strictDepartureTime: true, maxDurationHours: 4 });
+    expect(mockSnapshotCreateMany.mock.calls[0]?.[0].data[0]).toMatchObject({ departureTime: '09:00', arrivalTime: '11:00', flightNumber: 'DL 345', flightId: 'Delta-DL345-BRI-JFK-2026-11-07' });
+  });
+
+  it('rejects incompatible strict selected flights before persisting a tracker', async () => {
+    const flight = { travelDate: '2026-11-07', price: 431, currency: 'EUR', airline: 'Delta', bookingUrl: null, stops: 0, duration: null, layovers: null, departureTime: '19:00', arrivalTime: null, seatsLeft: null, flightNumber: null };
+    await expect(createTrackedQueries({ ...baseParsed, timePreference: 'morning', strictDepartureTime: true }, 'morning flight', [{ route: baseRoute, flights: [flight] }])).rejects.toThrow('criteria');
+    expect(mockQueryCreate.mock.calls).toEqual([]);
   });
 
   // Issue 65: a picked Turkish flight used to silently flag the saved query as

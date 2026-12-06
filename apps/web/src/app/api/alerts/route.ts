@@ -1,18 +1,20 @@
 import { apiError, apiSuccess } from '@/lib/api-response';
 import { prisma } from '@/lib/prisma';
+import { flightDayStart } from '@/lib/criteria/flight-expiry';
 import { isMultiUserEnabled } from '@/lib/multi-user';
-import { getCurrentUser } from '@/lib/user-auth';
+import { getCurrentProfile } from '@/lib/user-auth';
+import type { Prisma } from '@/generated/prisma/client';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
   const multiUser = await isMultiUserEnabled();
 
-  let userIdFilter: string | undefined;
+  let userFilter: Prisma.QueryWhereInput = {};
   if (multiUser) {
-    const user = await getCurrentUser();
+    const user = await getCurrentProfile();
     if (!user) return apiError('Unauthorized', 401);
-    userIdFilter = user.id;
+    userFilter = user.isAdmin ? { OR: [{ userId: user.id }, { userId: null }] } : { userId: user.id };
   }
 
   // Get active non-seed queries, scoped to the current user in multi-user mode
@@ -20,8 +22,8 @@ export async function GET() {
     where: {
       active: true,
       isSeed: false,
-      expiresAt: { gt: new Date() },
-      ...(userIdFilter !== undefined ? { userId: userIdFilter } : {}),
+      dateFrom: { gte: flightDayStart() },
+      ...userFilter,
     },
     select: {
       id: true,

@@ -24,6 +24,7 @@ model Query {
   preferredAirlines String[] @default([])
   preferredAggregators String[] @default([]) // per-query override of User.preferredAggregators; empty = inherit
   timePreference  String   @default("any")
+  strictDepartureTime Boolean @default(false)
   cabinClass      String   @default("economy")
   tripType        String   @default("round_trip") // 'one_way' | 'round_trip'
   currency        String?
@@ -48,6 +49,9 @@ model Query {
   editEvents QueryEditEvent[]
   travelJobs TravelJob[]
   travelAlerts TravelAlertDelivery[]
+  notificationPolicy QueryNotificationPolicy?
+  alertSettings QueryAlertSettings?
+  alertRules QueryAlertRule[]
   user      User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([active])
@@ -55,6 +59,54 @@ model Query {
   @@index([isSeed])
   @@index([groupId])
   @@index([userId])
+}
+
+model ParseJob {
+  id String @id @default(cuid())
+  ownerId String?
+  owner User? @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  capabilityHash String?
+  actorScope String
+  ipHash String
+  dedupKey String
+  status String @default("queued")
+  input Json
+  provider String
+  configFingerprint String
+  promptDate String
+  claimOwner String?
+  generation Int @default(0)
+  leaseUntil DateTime?
+  result Json?
+  error String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  expiresAt DateTime
+  queueUntil DateTime
+
+  @@index([status, createdAt])
+  @@index([actorScope, dedupKey, expiresAt])
+  @@index([ipHash, createdAt])
+  @@index([expiresAt])
+}
+
+// Retained independently of result ownership until local execution settles.
+model ParseReservation {
+  id String @id
+  jobId String @unique
+  actorScope String
+  ipHash String
+  provider String
+  claimOwner String
+  generation Int
+  leaseUntil DateTime
+  deadline DateTime
+  quarantinedAt DateTime?
+  settledAt DateTime?
+  recoveredBy String?
+  createdAt DateTime @default(now())
+
+  @@index([settledAt, provider])
 }
 
 model QueryEditEvent {
@@ -122,6 +174,7 @@ model FetchRun {
 }
 
 model ExtractionConfig {
+  providerRevision     Int       @default(0)
   id                   String    @id @default("singleton")
   provider             String    @default("anthropic")
   model                String    @default("claude-haiku-4-5-20251001")
@@ -130,7 +183,7 @@ model ExtractionConfig {
   enabled              Boolean   @default(true)
   scrapeInterval       Int       @default(3) // hours — global default
   defaultSearchMethod  String    @default("ai") // 'ai' | 'manual'
-  adminPasswordHash    String?
+  setupComplete        Boolean   @default(false)
   communitySharing     Boolean   @default(false)
   communityRegistrationOpen Boolean @default(false) // hub side: accept new community key registrations (opt-in). Env COMMUNITY_REGISTRATION_OPEN still works as an override.
   communityApiKey      String?
@@ -138,18 +191,10 @@ model ExtractionConfig {
   defaultCurrency      String?   // ISO 4217 (EUR, GBP). null = Google auto-detects
   defaultCountry       String?   // ISO 3166-1 alpha-2 (DE, GB). null = Google auto-detects
   customBaseUrl        String?   // e.g. http://localhost:11434/v1
-  // Admin-entered provider API keys, encrypted at rest via lib/secret-crypto
-  // (AES-256-GCM, keyed on ADMIN_SESSION_SECRET) exactly like vpnActivationCode.
-  // Resolved BEFORE the matching env var so a self-hosted user can set a key in
-  // the GUI without editing ~/.flight-finder/.env or restarting the stack (#149).
-  anthropicApiKey      String?   // encrypted ANTHROPIC_API_KEY override
-  openaiApiKey         String?   // encrypted OPENAI_API_KEY override
-  googleApiKey         String?   // encrypted GOOGLE_AI_API_KEY override
-  vpnProvider          String?   // 'none' | 'expressvpn' | 'mullvad' (via Tailscale)
+  vpnProvider          String?   // 'none' | 'expressvpn' | 'mullvad'
   vpnCountries         String[]  @default([]) // default VPN countries (used when query has none)
   vpnActivationCode    String?   // encrypted VPN activation code
   multiUserMode        Boolean   @default(false) // self-hosted only; admin manages User table for households
-  adminSessionsValidFrom DateTime? // admin sessions issued before this instant are revoked (set on admin password change)
   cabinAlertBaselineCutoff DateTime? // set once on the first notify cycle after the cabin-class scrape fix; non-economy queries ignore snapshots scraped before it for the new-low baseline (pre-fix snapshots are Economy fares mislabeled as the requested cabin)
   updatedAt            DateTime  @updatedAt
   extractTimeoutSeconds Int @default(90)
@@ -168,12 +213,16 @@ model ExtractionConfig {
   previewAdmissionCap   Int?     // max concurrent preview runs per client IP; null = PREVIEW_ADMISSION_CAP env / default
 }
 
+model SidedoorState {
+  id       String @id
+  revision String
+  state    Json
+}
+
 model User {
   id                String   @id @default(cuid())
   username          String   @unique
   displayName       String?
-  passwordHash      String?  // null = passwordless member (taps to sign in); admins always have one
-  sessionsValidFrom DateTime? // sessions issued before this instant are revoked (set on password change/reset)
   isAdmin           Boolean  @default(false)
   avatar            String?  // preset avatar slug (see lib/avatars.ts); null falls back to initials
   theme             String?  // personal theme id (see lib/theme.ts); null falls back to ExtractionConfig.theme
@@ -199,6 +248,7 @@ model User {
   carRefreshRequests CarRefreshRequest[]
   carParseGate CarParseGate?
   travelJobs TravelJob[]
+  parseJobs ParseJob[]
   channels NotificationChannel[]
 
   @@index([isAdmin])
@@ -526,6 +576,42 @@ model TravelAlertDelivery {
   @@index([pending, nextAttemptAt])
 }
 
+model QueryNotificationPolicy {
+  queryId    String @id
+  mode       String @default("inherit")
+  channelIds String[] @default([])
+  revision   Int @default(0)
+  updatedAt  DateTime @updatedAt
+  query      Query @relation(fields: [queryId], references: [id], onDelete: Cascade)
+}
+
+model QueryAlertSettings {
+  queryId  String @id
+  revision Int @default(0)
+  query    Query @relation(fields: [queryId], references: [id], onDelete: Cascade)
+}
+
+model QueryAlertRule {
+  id                String @id @default(cuid())
+  queryId           String
+  flightId          String?
+  currency          String
+  targetPrice       Float?
+  dropAbs           Float?
+  dropPct           Float?
+  enabled           Boolean @default(true)
+  cooldownMinutes   Int @default(0)
+  revision          Int @default(1)
+  baselinePrice     Float?
+  lastNotifiedPrice Float?
+  lastNotifiedAt    DateTime?
+  criteriaVersion   String
+  eventSequence     Int @default(0)
+  query             Query @relation(fields: [queryId], references: [id], onDelete: Cascade)
+
+  @@index([queryId, enabled])
+}
+
 model NotificationChannel {
   id        String   @id @default(cuid())
   userId    String?  // owner; null = global/admin-owned (single-user self-hosted). set = per-user (multi-user mode)
@@ -547,9 +633,12 @@ model ApiUsageLog {
   id           String   @id @default(cuid())
   provider     String
   model        String
-  inputTokens  Int
-  outputTokens Int
-  costUsd      Float
+  inputTokens  Int?
+  outputTokens Int?
+  cachedInputTokens Int?
+  cacheWriteTokens Int?
+  reasoningTokens Int?
+  costUsd      Float?
   operation    String
   durationMs   Int
   error        String?

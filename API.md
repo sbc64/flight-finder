@@ -12,6 +12,8 @@ Auth requirements depend on mode and endpoint family:
 
 - `/api/cron/scrape` always requires `Authorization: Bearer <CRON_SECRET>`.
 - `/api/admin/*` routes require an admin session cookie.
+- `/api/queries/{id}/notifications` and `/api/queries/{id}/alerts` require the tracker owner's selected profile,
+  an admin session, or the matching tracker capability, within the instance's access rules.
 - `/api/analytics/track` is gated to internal callers via `ADMIN_SESSION_SECRET`.
 - `/api/community/ingest` requires a registered community API key.
 - `/api/community/register` requires `COMMUNITY_REGISTRATION_OPEN=true` and passes rate limiting.
@@ -60,32 +62,37 @@ Content-Type: application/json
 
 ```json
 {
+  "ok": true,
   "data": {
-    "routes": [
-      {
-        "origin": "JFK",
-        "originName": "New York JFK",
-        "destination": "CDG",
-        "destinationName": "Paris Charles de Gaulle"
-      }
-    ],
-    "dateFrom": "2026-06-12",
-    "dateTo": "2026-06-18",
-    "flexibility": 3,
-    "cabinClass": "economy",
-    "tripType": "round_trip",
-    "currency": "USD",
-    "maxPrice": null,
-    "maxStops": null,
-    "preferredAirlines": [],
-    "timePreference": "any",
-    "message": "Searching JFK → CDG around June 15 ± 3 days",
-    "needsClarification": false
+    "parsed": {
+      "origin": "JFK",
+      "originName": "New York JFK",
+      "destination": "CDG",
+      "destinationName": "Paris Charles de Gaulle",
+      "origins": [{ "code": "JFK", "name": "New York JFK" }],
+      "destinations": [{ "code": "CDG", "name": "Paris Charles de Gaulle" }],
+      "dateFrom": "2026-06-12",
+      "dateTo": "2026-06-18",
+      "flexibility": 3,
+      "cabinClass": "economy",
+      "tripType": "round_trip",
+      "currency": "USD",
+      "maxPrice": null,
+      "maxStops": null,
+      "maxDurationHours": null,
+      "preferredAirlines": [],
+      "timePreference": "any"
+    },
+    "confidence": "high",
+    "ambiguities": [],
+    "dateSpanDays": 6
   }
 }
 ```
 
-If `needsClarification` is `true`, the response includes a `message` asking the user to clarify. You can continue the conversation by passing `conversationHistory`:
+When confidence is `medium` or `low`, `ambiguities` contains questions and
+optional answer choices. `parsed` retains the best available route, or is null
+when no route can be inferred. Continue by passing `conversationHistory`:
 
 ```json
 {
@@ -96,6 +103,80 @@ If `needsClarification` is `true`, the response includes a `message` asking the 
   ]
 }
 ```
+
+#### Optional background parsing
+
+Synchronous parsing remains the default. Add `"mode": "async"` to the same
+request to persist a private job and return HTTP 202:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "id": "parse-job-id",
+    "status": "queued",
+    "expiresAt": "2026-10-07T12:00:00.000Z"
+  }
+}
+```
+
+Poll `GET /api/parse/{id}`. Status is `queued`, `running`, `completed`, `failed`
+or `cancelled`. A completed job includes `data.result` with the synchronous
+response's `parsed`, `confidence`, `ambiguities` and `dateSpanDays` fields.
+`DELETE /api/parse/{id}` cancels queued or running work. Terminal jobs retain
+their existing status. Responses use `Cache-Control: private, no-store`.
+
+Jobs belong to the current profile, including the household owner in solo mode.
+Another profile receives 404, including administrators. Anonymous creation,
+where instance admission permits it, also returns a random `data.capability`.
+Send it in `X-Parse-Capability` for polling, cancellation or an identical POST
+retry. Keep capabilities out of URLs and logs. The database stores their keyed
+hashes. Capabilities cannot authorize another profile's job. Access-store
+failures return 503.
+
+Deduplication includes the owner or capability scope, effective conversation
+history, selected provider/model, relevant settings, credential authority and
+captured UTC prompt date. An identical completed request can reuse its private
+result for 24 hours. Failed or cancelled work requires a new request. Queries
+are trimmed to 5 through 500 characters; history takes the first 12 valid
+entries, then the last six turns with 2,000 characters per turn.
+
+Async parsing allows two persisted execution reservations globally and one per
+provider, independently of browser/VPN travel admission. Queued work is capped
+at 32 globally, four outstanding jobs per owner/capability and eight per trusted
+client IP. At most 30 new jobs per IP are admitted per minute; the existing
+request limiter remains in place. A capacity rejection returns 429 and
+`Retry-After`. Rotating guest capabilities does not bypass IP admission.
+
+The worker runs even when automatic scraping is disabled. Queued work survives
+server restarts and expires after ten minutes in the queue. Running work has a
+630-second outer deadline, in addition to the configured SDK timeout or the
+CLI's 240-second limit. Claims renew every two seconds and expire after 15
+seconds. Configuration or credential changes fail the old job with
+`configuration_changed`. Usage is recorded once through the canonical parser;
+a blocked usage write fails with `usage_unavailable` instead of accepting an
+unlogged result. Cancellation reaches the provider transport and CLI process
+group. An interrupted worker fails explicitly and is never retried
+automatically. Retained input and results expire after 24 hours.
+
+An unverified execution reservation pauses new work for that provider. After
+stopping the previous local worker and its CLI processes, an administrator
+can read `GET /api/admin/parse` and POST the returned reservation `id`,
+`generation`, `actorScope` and `"localWorkersStopped": true` to the same
+endpoint. Recovery rejects live claims and stale generations. It releases
+capacity without reviving the interrupted job. Local cancellation or recovery
+does not guarantee that a remote provider stops processing or billing.
+
+The web checkbox is opt-in. The UI polls with bounded HTTP requests, returns
+results through the existing clarification flow and cancels acknowledged jobs
+when the component unmounts. A failed cancellation is reported explicitly.
+Apply the additive Prisma schema before starting upgraded web workers.
+Optional CLI background parsing is tracked separately in
+[#264](https://github.com/affromero/flight-finder/issues/264) and available through
+`flight-finder parse "JFK to LAX Friday" --mode async --server <origin> --json`.
+Local `parse --mode async` runs a worker for its own job until command exit;
+`--headless --parse-mode async` opts the terminal wizard into the same lifecycle.
+See [CLI usage](README.md#headless-cli) for identity and cancellation behavior.
 
 ---
 
@@ -155,7 +236,27 @@ Content-Type: application/json
 }
 ```
 
-**Optional fields:** `maxPrice` (number), `maxStops` (number), `preferredAirlines` (string[]), `timePreference` (string).
+**Optional fields:** `maxPrice` (number), `maxStops` (number), `maxDurationHours`
+(integer from 1 to 48), `preferredAirlines` (string[]), `timePreference`
+(`any`, `morning`, `afternoon`, `evening`, `redeye`), `strictDepartureTime` (boolean,
+default `false`). These departure fields also apply to `POST /api/preview`.
+
+Departure windows use the outbound airport's local clock. Morning is before
+12:00, afternoon is 12:00 through 18:00 inclusive, evening is after 18:00, and
+red-eye is 22:00 through 23:59. With `strictDepartureTime: true`, a named window
+is required and unknown or malformed departure times are excluded. With strict
+filtering disabled, the window remains a search preference. The parser never
+enables strict filtering without an explicit user choice.
+
+Selected flights can carry `departureTime`, `arrivalTime` and `flightNumber`.
+The server preserves these and derives the flight identity. A selected fare
+outside a strict window returns 400 before creating a tracker.
+
+`PATCH /api/queries/{id}` accepts the same departure fields with the existing
+owner session or `deleteToken` authorization. Changes apply to grouped siblings
+and record edit history, which establishes the revised alert baseline. An edit
+that would leave any sibling strict without a named window returns 400. Changing
+or disabling the window changes visible history without deleting observations.
 
 **Response:**
 
@@ -186,6 +287,186 @@ headless CLI (`flight-finder --headless`) talks directly to Postgres and
 auto-attaches new trackers to the first admin user in multi user mode,
 so it keeps working without auth. Solo and hosted deployments are
 unaffected.
+
+---
+
+### Choose notification recipients for a flight tracker
+
+`GET /api/queries/{id}/notifications` returns
+`{ "ok": true, "data": { "settings": { "mode": "inherit", "revision": 0,
+"channelIds": [], "channels": [...] } } }`. Each available channel includes
+only its `id`, `type`, `label` and `enabled` flag. Credentials and destinations
+are omitted. Responses use `Cache-Control: private, no-store`.
+
+An admin session or the tracker's selected owner profile can read and edit these
+settings. A matching tracker capability also grants access. Send it as
+`x-delete-token` on GET or `deleteToken` in the PATCH body.
+
+```http
+PATCH /api/queries/{id}/notifications
+Content-Type: application/json
+
+{ "mode": "selected", "channelIds": ["channel-id"], "revision": 0 }
+```
+
+`inherit` preserves the existing owner and household channels. `selected`
+chooses specific available channels, including disabled channels. An explicit
+empty selection mutes this tracker. Inherited settings require an empty
+`channelIds` array. Channel IDs are normalized and duplicate IDs are removed.
+The PATCH response returns the same settings shape with its new revision.
+An unchanged normalized selection retains its revision. A stale revision returns
+409; reload before saving again. Unavailable or foreign channel IDs return 400.
+
+Recipient edits affect only this tracker, including when its page shows grouped
+routes. They preserve its scrape criteria, history and alert baseline. Pending
+events with explicit recipients retain the policy revision and channel
+configuration authority. Changing the policy, deleting or reassigning a
+selected channel, or changing its configuration cancels those pending events.
+Disabled selected channels wait for re-enabling, and accepted channels retain
+their delivery receipts during retries. A request already in flight may reach
+its recipient before a policy change takes effect.
+
+Upgrades add the `QueryNotificationPolicy` table through the existing schema
+update flow. Existing trackers inherit their previous recipients and pending
+legacy events retain their identity.
+
+---
+
+### Configure flight price alert rules
+
+`GET /api/queries/{id}/alerts` returns `{ "ok": true, "data": { "settings":
+{ "revision": 0, "rules": [], "currency": "USD", "fixedCurrency": null,
+"flights": [...] } } }`. The owner profile, an admin session or a matching
+tracker capability can read and edit it. Send the capability as `x-delete-token`
+on GET or `deleteToken` in the PUT body. Responses are private and uncached.
+
+```http
+PUT /api/queries/{id}/alerts
+Content-Type: application/json
+
+{
+  "revision": 0,
+  "rules": [{
+    "flightId": null,
+    "currency": "USD",
+    "targetPrice": 150,
+    "dropAbs": 20,
+    "dropPct": 0.1,
+    "enabled": true,
+    "cooldownMinutes": 0
+  }]
+}
+```
+
+PUT replaces this tracker's full rule collection, up to 20 rules. Keep the
+server's `id` when editing a rule; omit an ID when creating one. Omitted rules
+are deleted. Foreign and duplicate IDs return 400. An unchanged collection
+retains its revision and runtime state. Stale revisions return 409; reload
+before saving. Tracker groups have independent rule collections and recipient
+settings. Rule edits preserve scrape criteria and price history.
+
+Every rule requires at least one positive threshold. `targetPrice` and `dropAbs`
+are amounts in its explicit three-letter currency. `dropPct` is a fraction
+strictly between 0 and 1: `0.1` means 10%. The browser displays percentages, so
+enter 10 there. Thresholds are combined with OR. Cooldown is an integer from
+0 to 10080 minutes, defaulting to 0. Thresholds accept finite JSON numbers up
+to 1e12; strings and server-owned runtime fields are rejected.
+
+`flightId: null` follows the lowest eligible latest fare in the rule's currency.
+Flight-specific rules use an identifiable `id` and currency pair from `flights`.
+Choices reconcile legacy observations with canonical flight identities and omit
+ambiguous or unavailable flights. A previously selected unavailable flight can
+still be paused, edited without changing scope, or removed. `currency` suggests
+the current comparison currency; it does not convert fares. `fixedCurrency`
+is the tracker's explicit currency, if set. Auto-currency trackers can use a
+different explicit rule currency, including before any fare is observed.
+Changing the scope's currency requires reconsidering amount thresholds.
+
+Drops start from the latest eligible price when a rule is saved. If none exists,
+the first eligible observation establishes its drop baseline. A triggered drop
+advances that baseline in the same transaction as its durable event. Repeated
+prices are suppressed until another decrease or a recovery above the target
+and drop baseline. Target-only rules rearm above their target. Cooldown limits
+new events without consuming a qualifying decrease during the wait. Changing
+rule configuration resets its baseline, deduplication and cooldown. Changing
+scrape criteria resets those values against the next eligible observation.
+Latest observations win before availability, criteria or currency filtering;
+old cheap fares cannot reappear after a newer unavailable observation.
+
+One or more enabled rules replace generic historical-low notifications for this
+tracker. With no enabled rules, historical-low notifications remain active.
+Existing visual price history and historical lows are unchanged. Custom events
+never advance the historical-low notification compatibility marker. Recipients
+still use the independent notification policy described above.
+
+Rule state and outbox events share the price transaction. Failed recipients retry
+the durable event, and accepted receipts survive other recipients' failures.
+Rule collection, rule revision, scrape criteria and recipient authority are
+checked when claiming, sending and acknowledging. Configuration edits revoke
+queued events. An already accepted or in-flight transport request may still
+reach its recipient, and a lost acknowledgment may cause a retry to repeat it.
+
+Upgrades add `QueryAlertSettings` and `QueryAlertRule` through the existing schema
+update flow. Existing trackers have no custom rules and keep historical-low
+behavior. No environment variables or CLI defaults change. The web controls
+and API configure rules; web scraping and delivery evaluate them.
+
+---
+
+### Configure a WhatsApp gateway channel
+
+Create a channel through `POST /api/admin/notifications` under an admin session:
+
+```json
+{
+  "type": "whatsapp",
+  "label": "My phone",
+  "config": {
+    "gatewayUrl": "https://gateway.example/whatsapp",
+    "apiKey": "gateway-api-key",
+    "account": "gateway-account",
+    "destinationType": "phone",
+    "destination": "+573001234567",
+    "locale": "en",
+    "includeTrackerLink": false
+  }
+}
+```
+
+Each channel has one destination and its own outbox receipt. Phone destinations
+use a `+` country code followed by 7 to 15 digits. For a group, set
+`destinationType` to `group` and supply the gateway's group ID without whitespace.
+The API key, account and destination are encrypted at rest. Channel responses
+replace them with `apiKeySet`, `accountSet` and `destinationSet` flags. Blank
+secret fields on PATCH retain their current values. Switching between phone
+and group requires a new destination in that PATCH.
+
+The gateway URL must use HTTP or HTTPS without embedded credentials, a query
+string or fragment. Its path prefix is preserved. The gateway must implement
+these POST endpoints with the `X-API-Key` header:
+
+| Destination | Endpoint appended to `gatewayUrl` | JSON body |
+| --- | --- | --- |
+| Phone | `/api/messages/send` | `{ "account": "...", "phone": "+...", "message": "..." }` |
+| Group | `/api/groups/send-message` | `{ "account": "...", "groupId": "...", "message": "..." }` |
+
+HTTP 2xx acknowledges acceptance. The gateway must return a non-2xx status when
+it rejects a message; a JSON error inside a 2xx response cannot signal failure.
+Requests reject redirects, respect cancellation and have a 15-second deadline.
+Errors expose the HTTP status without gateway response bodies. User-owned
+channels require public destinations and pin validated DNS addresses. Household
+channels configured by an admin can use an internal gateway.
+
+Flight price messages support `en`, `es`, `pt`, `de` and `fr`, with English as
+the default. Other alert and test messages keep their original content. HTTP(S)
+booking links are included when available. Tracker links are omitted unless
+`includeTrackerLink` is true. Recipients can see any tracker link that you share.
+Select these channels through the tracker recipient controls described above.
+
+Successful channel receipts survive retries of other recipients. A gateway may
+accept a message before a request times out or before its receipt is saved, so
+delivery retries can repeat that message. No new schema or environment variables
+are required for the channel.
 
 ---
 
@@ -298,19 +579,64 @@ Content-Type: application/json
 
 ### Admin endpoints
 
-#### VPN configuration
+#### Mullvad comparisons through Tailscale
 
-`PATCH /api/admin/config` accepts `vpnProvider: "mullvad"` for Mullvad through
-Tailscale, alongside `"expressvpn"`, `"none"`, and `null`. Set `vpnCountries`
-to an array of uppercase two-letter country codes, for example `["DE", "US"]`.
-Mullvad enrollment happens in the dedicated Tailscale sidecar; do not send a
-Tailscale auth key or Mullvad account number as `vpnActivationCode`.
+Settings supports `none` (the existing default), `expressvpn` and `mullvad`.
+Administrators save `vpnProvider` and `vpnCountries` through
+`PATCH /api/admin/config`, with `expectedUpdatedAt` and `expectedRevision` from
+the current configuration. Disabling the provider stores `null`. Mullvad does
+not use an ExpressVPN activation code. Comparison countries must have a
+[supported browser profile](apps/web/src/lib/scraper/country-profiles.ts).
+The provider also requires an available exit peer before connecting.
 
-`GET /api/vpn/status` returns `provider`, `configured`, `sidecarRunning`, and
-`ready`. For Mullvad, readiness requires a running userspace Tailscale daemon
-with available Mullvad exits. It does not establish a VPN connection or verify
-the public exit IP. Each comparison pass verifies egress when connecting.
-Readiness never authorizes clearing a travel recovery incident.
+Mullvad requires the [Tailscale Mullvad add-on and device permission](https://tailscale.com/docs/features/exit-nodes/mullvad-exit-nodes).
+An ordinary Mullvad subscription does not grant this Tailscale device access.
+The optional `docker-compose.mullvad.yml` overlay runs a dedicated daemon in
+[userspace networking mode](https://tailscale.com/docs/concepts/userspace-networking)
+with its own state and socket volumes. It exposes no host ports and requires
+neither a TUN device nor `NET_ADMIN`. The bridge mounts only that dedicated
+daemon's socket. Supply `TS_AUTHKEY` through the caller's environment on first
+enrollment, grant the device Mullvad access, then select Mullvad in Settings.
+The overlay pins the daemon and bridge CLI to Tailscale `v1.102.5`; both use
+`TAILSCALE_IMAGE` when the operator supplies another compatible version.
+
+```sh
+docker compose -f docker-compose.prod.yml -f docker-compose.mullvad.yml up -d
+```
+
+Use one VPN overlay at a time. The standalone web application captures
+`TAILSCALE_VPN_API_URL` (default `http://tailscale-vpn:8000`) and
+`TAILSCALE_VPN_SOCKS_URL` (default `socks5://tailscale:1055`). The API URL accepts
+HTTP or HTTPS with no credentials, query, fragment or path. The browser proxy
+accepts SOCKS5 with no credentials, query, fragment or path. The bridge must use
+the identical proxy URL. Endpoint and proxy identities are fingerprinted in
+persistent travel admission; changing either while a lease is held quarantines
+shared execution.
+
+`GET /api/vpn/status` reports `provider`, `configured`, `sidecarRunning`, and
+`ready`. Mullvad also reports available `countries` that have supported browser
+profiles. A malformed response, proxy mismatch, unavailable peers or a bridge
+incident produces `ready: false` and an explicit `error`, without internal
+endpoint URLs or daemon output. Reading readiness never changes the exit node.
+Readiness does not mean a comparison has connected or that every configured
+country is currently available.
+
+Before a comparison, the bridge validates the daemon's userspace and selected
+exit state. It changes only exit selection, verifies the selected peer, probes
+Mullvad through the same SOCKS proxy with remote DNS, and rechecks selection.
+The web provider independently verifies the observed IP's country with the
+installed country database. It accepts no unverified or private exit address.
+Mullvad uses the existing serialized VPN lease alongside independent browser
+work; successful completion verifies disconnect before releasing that lease.
+
+Cancellation reaches HTTP requests and real CLI subprocesses, including the
+initial disconnect before work starts. An uncertain mutation leaves the bridge
+and shared admission blocked. Stop the old worker, inspect the dedicated
+daemon's selected exit, verify network state, then restart the bridge and use
+the [administrator recovery flow](#shared-travel-recovery). Neither a readiness
+response nor a bridge restart automatically clears persistent quarantine.
+Never mount the host Tailscale socket here. The bridge performs no `down`,
+`logout` or re-enrollment operation.
 
 #### Shared travel recovery
 

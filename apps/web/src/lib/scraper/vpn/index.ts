@@ -9,10 +9,12 @@ export function createVpnProvider(type: VpnProviderType): VpnProvider {
       return new MullvadVpnProvider();
     case 'expressvpn':
       return new ExpressVpnProvider();
+    case 'mullvad':
+      return new MullvadVpnProvider();
     case 'none':
-    default:
       return new NoopVpnProvider();
+    default:
+      throw new Error('Unsupported VPN configuration');
   }
 }
-
-export type { VpnProvider, VpnProviderType, VpnStatus } from './types';
+export type { VpnProvider, VpnProviderType } from './types';

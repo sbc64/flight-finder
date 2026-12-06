@@ -1,4 +1,4 @@
-import { redactChannelConfig, assertPublicUrl, type ChannelType } from './channels';
+import { redactChannelConfig, assertPublicUrl, type ChannelType } from './channels/index';
 
 export interface ChannelRow {
   id: string;
@@ -30,6 +30,9 @@ export function assertChannelUrls(type: ChannelType, rawConfig: unknown): void {
   const c = (rawConfig ?? {}) as Record<string, unknown>;
   if (type === 'webhook' && typeof c.url === 'string') {
     assertPublicUrl(c.url, { trusted: true });
+  }
+  if (type === 'whatsapp' && typeof c.gatewayUrl === 'string') {
+    assertPublicUrl(c.gatewayUrl, { trusted: true });
   }
   if (type === 'ntfy' && typeof c.server === 'string' && c.server.trim() && c.server !== 'https://ntfy.sh') {
     assertPublicUrl(c.server, { trusted: true });

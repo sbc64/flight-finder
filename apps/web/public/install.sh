@@ -35,8 +35,6 @@ esac
 BASE_URL="${FLIGHT_FINDER_URL:-https://flight-finder.org}"
 # Test overrides (used by scripts/install-flow-test.sh)
 FLIGHT_FINDER_REPO="https://github.com/affromero/flight-finder.git"
-FLIGHT_FINDER_API_KEY="${FLIGHT_FINDER_API_KEY:-}"
-FLIGHT_FINDER_API_PROVIDER="${FLIGHT_FINDER_API_PROVIDER:-}"
 FLIGHT_FINDER_EXTRA_ENV="${FLIGHT_FINDER_EXTRA_ENV:-}"
 
 # Parse install-time flags. --no-browser suppresses the auto-open at the end
@@ -238,32 +236,21 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 1b. Check if port is available
+# 1b. Load network setup and resolve the effective port before generating Compose.
 # ---------------------------------------------------------------------------
-port_in_use() {
-  if command -v lsof &>/dev/null; then
-    lsof -i :"$1" &>/dev/null
-  elif command -v ss &>/dev/null; then
-    ss -tlnp | grep -q ":$1 "
-  elif command -v netstat &>/dev/null; then
-    netstat -tlnp 2>/dev/null | grep -q ":$1 "
-  else
-    return 1
+if [ -n "${FLIGHT_FINDER_CLI_SOURCE:-}" ]; then
+  NETWORK_HELPER="$(dirname "$FLIGHT_FINDER_CLI_SOURCE")/install/network.sh"
+  [ -f "$NETWORK_HELPER" ] || fail "Missing installer network helper: $NETWORK_HELPER"
+  source "$NETWORK_HELPER"
+else
+  NETWORK_HELPER=$(mktemp)
+  if ! curl -fsSL "$BASE_URL/install/network.sh" -o "$NETWORK_HELPER"; then
+    rm -f "$NETWORK_HELPER"
+    fail "Could not download installer network configuration"
   fi
-}
-
-while port_in_use "$HOST_PORT"; do
-  warn "Port ${HOST_PORT} is already in use."
-  if [ "${FLIGHT_FINDER_YES:-}" = "1" ]; then
-    HOST_PORT=$((HOST_PORT + 1))
-  else
-    echo ""
-    read -rp "  Enter a different port [default: $((HOST_PORT + 1))]: " NEW_PORT < /dev/tty
-    HOST_PORT="${NEW_PORT:-$((HOST_PORT + 1))}"
-  fi
-done
-
-ok "Port ${HOST_PORT} is available"
+  source "$NETWORK_HELPER"
+  rm -f "$NETWORK_HELPER"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Migrate from old install location
@@ -356,6 +343,7 @@ fi
 # 3. Create install directory + write docker-compose.yml
 # ---------------------------------------------------------------------------
 mkdir -p "$FLIGHT_FINDER_DIR"
+configure_install_network
 
 # When this install was migrated from ~/.fairtrail, keep `name: fairtrail` at
 # the top of the generated compose. That maps the project name back to the
@@ -421,6 +409,8 @@ services:
       CHROME_PATH: /usr/bin/chromium-browser
       NODE_ENV: production
       SELF_HOSTED: "true"
+      APP_URL: \${APP_URL:-http://localhost:${HOST_PORT}}
+      SIDEDOOR_PASSWORD_ORIGINS: '\${SIDEDOOR_PASSWORD_ORIGINS-${INSTALL_PASSWORD_ORIGINS}}'
 $EXTRA_HOSTS_BLOCK
     volumes:
       - app-data:/app/data
@@ -525,14 +515,11 @@ if ! echo "$PATH" | tr ':' '\n' | grep -qx "$INSTALL_BIN"; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Detect LLM providers (Claude Code CLI / Codex CLI / Ollama / API key)
+# 5. Detect local AI runtimes
 # ---------------------------------------------------------------------------
 CLAUDE_CODE_DETECTED=false
 CODEX_DETECTED=false
 OLLAMA_DETECTED=false
-OLLAMA_HOST_VAL=""
-API_KEY_VAR=""
-API_KEY_VAL=""
 
 if command -v claude &>/dev/null && [ -d "$HOME/.claude" ]; then
   CLAUDE_CODE_DETECTED=true
@@ -582,79 +569,13 @@ if curl -sf http://localhost:11434/api/tags >/dev/null 2>&1; then
   OLLAMA_MODEL_COUNT=$(echo "$OLLAMA_MODELS" | grep -c . 2>/dev/null || echo 0)
   ok "Ollama detected — ${OLLAMA_MODEL_COUNT} model(s) installed locally"
 
-  if [ "$CONTAINER_CMD" = "podman" ]; then
-    OLLAMA_HOST_VAL="http://host.containers.internal:11434"
-  else
-    OLLAMA_HOST_VAL="http://host.docker.internal:11434"
-  fi
-fi
-
-HAS_CLI_OR_LOCAL=false
-if [ "$CLAUDE_CODE_DETECTED" = true ] || [ "$CODEX_DETECTED" = true ] || [ "$OLLAMA_DETECTED" = true ]; then
-  HAS_CLI_OR_LOCAL=true
-fi
-
-# Pre-set API key from env (for testing)
-if [ -n "$FLIGHT_FINDER_API_KEY" ] && [ -n "$FLIGHT_FINDER_API_PROVIDER" ]; then
-  API_KEY_VAR="$FLIGHT_FINDER_API_PROVIDER"
-  API_KEY_VAL="$FLIGHT_FINDER_API_KEY"
-  HAS_CLI_OR_LOCAL=true
-  ok "Using pre-configured $FLIGHT_FINDER_API_PROVIDER"
-fi
-
-if [ "$HAS_CLI_OR_LOCAL" = false ]; then
-  warn "No Claude Code, Codex CLI, or Ollama found"
-
-  if [ "${FLIGHT_FINDER_YES:-}" = "1" ]; then
-    warn "Non-interactive mode — skipping API key prompt"
-  else
-    echo ""
-    printf "  Paste an API key from any provider, or press Enter to skip:\n"
-    printf "  ${DIM}1. Anthropic  — https://console.anthropic.com/${RESET}\n"
-    printf "  ${DIM}2. OpenAI     — https://platform.openai.com/api-keys${RESET}\n"
-    printf "  ${DIM}3. Google AI  — https://aistudio.google.com/apikey${RESET}\n"
-    printf "  ${DIM}4. Ollama     — https://ollama.com (install locally, then re-run)${RESET}\n"
-    echo ""
-    read -rsp "  API key (or Enter to skip): " API_KEY_VAL < /dev/tty
-    echo ""
-  fi
-
-  if [ -z "$API_KEY_VAL" ]; then
-    warn "No API key — you can configure a provider later in the admin panel"
-  elif [[ "$API_KEY_VAL" == sk-ant-* ]]; then
-    API_KEY_VAR="ANTHROPIC_API_KEY"
-    ok "Detected Anthropic key"
-  elif [[ "$API_KEY_VAL" == sk-* ]]; then
-    API_KEY_VAR="OPENAI_API_KEY"
-    ok "Detected OpenAI key"
-  elif [[ "$API_KEY_VAL" == AI* ]]; then
-    API_KEY_VAR="GOOGLE_AI_API_KEY"
-    ok "Detected Google AI key"
-  else
-    echo ""
-    echo "  Which provider is this key for?"
-    echo "  1) Anthropic"
-    echo "  2) OpenAI"
-    echo "  3) Google AI"
-    read -rp "  Choice [1-3]: " PROVIDER_CHOICE < /dev/tty
-    case "$PROVIDER_CHOICE" in
-      1) API_KEY_VAR="ANTHROPIC_API_KEY" ;;
-      2) API_KEY_VAR="OPENAI_API_KEY" ;;
-      3) API_KEY_VAR="GOOGLE_AI_API_KEY" ;;
-      *) fail "Invalid choice" ;;
-    esac
-    ok "Using ${API_KEY_VAR}"
-  fi
 fi
 
 # ---------------------------------------------------------------------------
 # 6. Generate .env
 # ---------------------------------------------------------------------------
 if [ -f "$FLIGHT_FINDER_DIR/.env" ]; then
-  # Never clobber an existing .env, but non-destructively add any provider key
-  # detected or provided in this run that is not already present. Without this,
-  # re-running the installer to add a key was a silent no-op (#152). Existing
-  # lines (and any unrelated config) are left exactly as they are.
+  # Never clobber an existing deployment configuration.
   ENV_FILE="$FLIGHT_FINDER_DIR/.env"
   ENV_ADDED=0
   append_env_if_missing() {
@@ -672,11 +593,9 @@ if [ -f "$FLIGHT_FINDER_DIR/.env" ]; then
     ENV_ADDED=$((ENV_ADDED + 1))
     ok "Added ${_key} to existing .env"
   }
-  if [ -n "$API_KEY_VAR" ]; then
-    append_env_if_missing "$API_KEY_VAR" "$API_KEY_VAL"
-  fi
-  append_env_if_missing "OLLAMA_HOST" "$OLLAMA_HOST_VAL" "# Ollama (Docker-compatible address)"
   append_env_if_missing "CLAUDE_CODE_OAUTH_TOKEN" "${CLAUDE_SETUP_TOKEN:-}" "# Claude Code setup token (long-lived, from 'claude setup-token')"
+  append_env_if_missing "APP_URL" "${APP_URL:-}"
+  append_env_if_missing "SIDEDOOR_PASSWORD_ORIGINS" "${SIDEDOOR_PASSWORD_ORIGINS:-}"
   if [ "$ENV_ADDED" -eq 0 ]; then
     warn "Existing .env found — no new keys to add, keeping it as is"
   else
@@ -695,15 +614,9 @@ else
     echo "# Host port — the port YOU access in the browser."
     echo "# The container always listens on 3003 internally; do NOT set PORT."
     echo "HOST_PORT=${HOST_PORT}"
+    [ -z "${APP_URL:-}" ] || printf 'APP_URL=%s\n' "$APP_URL"
+    [ -z "${SIDEDOOR_PASSWORD_ORIGINS:-}" ] || printf 'SIDEDOOR_PASSWORD_ORIGINS=%s\n' "$SIDEDOOR_PASSWORD_ORIGINS"
     echo ""
-    if [ -n "$API_KEY_VAR" ]; then
-      echo "${API_KEY_VAR}=${API_KEY_VAL}"
-    fi
-    if [ -n "$OLLAMA_HOST_VAL" ]; then
-      echo ""
-      echo "# Ollama (Docker-compatible address)"
-      echo "OLLAMA_HOST=${OLLAMA_HOST_VAL}"
-    fi
     if [ -n "${CLAUDE_SETUP_TOKEN:-}" ]; then
       echo ""
       echo "# Claude Code setup token (long-lived, from 'claude setup-token')"
@@ -901,9 +814,27 @@ else
 fi
 
 
+CLAIM_CODE=""
+ACCESS_SETUP_REQUIRED=false
 if [ "${FLIGHT_FINDER_SKIP_START:-}" = "1" ]; then
   ok "Skipping container start (test mode)"
 else
+  $DC stop web
+  $DC up -d --no-recreate db redis
+  if ! PREPARE_OUTPUT=$($DC run --rm --no-deps -e SIDEDOOR_PREPARE_ONLY=true web); then
+    fail "Access preparation failed. The new app was not started."
+  fi
+  printf '%s\n' "$PREPARE_OUTPUT"
+  if ! printf '%s\n' "$PREPARE_OUTPUT" | grep -q '"role": "owner"'; then
+    if [ -t 0 ] || (tty -s </dev/tty 2>/dev/null); then
+      printf 'Create the first Admin profile and shared password.\n'
+      $DC run --rm --no-deps --entrypoint node web /app/packages/cli/dist/index.js access setup </dev/tty
+    else
+      ACCESS_SETUP_REQUIRED=true
+      warn "Local password setup is required. Run 'flight-finder access setup' in a terminal. Sign-in remains disabled until setup is complete."
+    fi
+  fi
+  CLAIM_CODE=$(printf '%s\n' "$PREPARE_OUTPUT" | sed -nE 's/.*"code"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | tail -n 1)
   $DC up -d 2>&1 | while IFS= read -r line; do
     printf "  ${DIM}%s${RESET}\n" "$line"
   done
@@ -915,19 +846,8 @@ else
   # ---------------------------------------------------------------------------
   info "Waiting for the app to start..."
 
-  RETRIES=60
-  until curl -sf "http://localhost:${HOST_PORT}/api/health" >/dev/null 2>&1; do
-    RETRIES=$((RETRIES - 1))
-    if [ "$RETRIES" -le 0 ]; then
-      warn "App didn't respond in 60s — run 'flight-finder logs' to debug"
-      break
-    fi
-    sleep 1
-  done
-
-  if [ "$RETRIES" -gt 0 ]; then
-    ok "Flight Finder is running"
-  fi
+  wait_for_install_access
+  ok "Flight Finder is running"
 fi
 
 # ---------------------------------------------------------------------------
@@ -936,7 +856,11 @@ fi
 echo ""
 printf "${BOLD}  ┌──────────────────────────────────────────────────┐${RESET}\n"
 printf "${BOLD}  │                                                  │${RESET}\n"
-printf "${BOLD}  │${RESET}   ${CYAN}Flight Finder is ready${RESET}                            ${BOLD}│${RESET}\n"
+if [ "$ACCESS_SETUP_REQUIRED" = true ]; then
+  printf '  Flight Finder is installed. Local password setup is required.\n'
+else
+  printf "${BOLD}  │${RESET}   ${CYAN}Flight Finder is ready${RESET}                            ${BOLD}│${RESET}\n"
+fi
 printf "${BOLD}  │${RESET}                                                  ${BOLD}│${RESET}\n"
 printf "${BOLD}  │${RESET}   Open:  ${BOLD}http://localhost:${HOST_PORT}${RESET}                  ${BOLD}│${RESET}\n"
 printf "${BOLD}  │${RESET}                                                  ${BOLD}│${RESET}\n"
@@ -945,16 +869,17 @@ if [ "$CLAUDE_CODE_DETECTED" = true ] || [ "$CODEX_DETECTED" = true ]; then
   printf "${BOLD}  │${RESET}   LLM:   ${GREEN}Using your existing CLI subscription${RESET}  ${BOLD}│${RESET}\n"
 elif [ "$OLLAMA_DETECTED" = true ]; then
   printf "${BOLD}  │${RESET}   LLM:   ${GREEN}Ollama (local)${RESET}                         ${BOLD}│${RESET}\n"
-elif [ -n "$API_KEY_VAR" ]; then
-  printf "${BOLD}  │${RESET}   LLM:   API key configured                     ${BOLD}│${RESET}\n"
 else
-  printf "${BOLD}  │${RESET}   LLM:   Configure in admin panel               ${BOLD}│${RESET}\n"
+  printf "${BOLD}  │${RESET}   LLM:   Configure in browser setup              ${BOLD}│${RESET}\n"
 fi
 
 printf "${BOLD}  │${RESET}                                                  ${BOLD}│${RESET}\n"
 printf "${BOLD}  └──────────────────────────────────────────────────┘${RESET}\n"
 echo ""
 printf "  Next time, just run: ${BOLD}flight-finder${RESET}\n"
+if [ -n "$CLAIM_CODE" ]; then
+  printf "  Owner claim: ${BOLD}%s${RESET} ${DIM}(enter at /access within 15 minutes)${RESET}\n" "$CLAIM_CODE"
+fi
 printf "  ${DIM}Ctrl+C to stop  |  flight-finder stop  |  flight-finder help${RESET}\n"
 echo ""
 
@@ -986,14 +911,7 @@ printf "    ${DIM}4)${RESET} Tailscale                     ${DIM}(private mesh; 
 printf "    ${DIM}5)${RESET} Skip / decide later\n"
 echo ""
 
-# Best-effort LAN IP for option 2.
-lan_ip() {
-  if [ "$OS" = "macos" ]; then
-    ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true
-  else
-    hostname -I 2>/dev/null | awk '{print $1}' || true
-  fi
-}
+print_install_connections
 
 REACH_CHOICE="1"
 if [ "${FLIGHT_FINDER_YES:-}" != "1" ]; then
@@ -1007,7 +925,7 @@ case "$REACH_CHOICE" in
     if [ "$CURRENT_BIND_ADDRESS" = "127.0.0.1" ]; then
       warn "Local network access is disabled. Use the desktop Local network option to change the binding."
     elif [ -n "$LAN_IP" ]; then
-      ok "On your network at: ${BOLD}http://${LAN_IP}:${HOST_PORT}${RESET}"
+      info "LAN address: ${BOLD}http://${LAN_IP}:${HOST_PORT}${RESET} (must be in the configured origins)"
       printf "  ${DIM}Open that on a phone on the same WiFi. It is http, so the phone can view\n"
       printf "  it but cannot install it as an app — use option 3 or 4 for that.${RESET}\n"
     else
@@ -1018,7 +936,7 @@ case "$REACH_CHOICE" in
     printf "  ${DIM}This opens a temporary ${RESET}${BOLD}public${RESET}${DIM} https URL to this machine. Anyone with\n"
     printf "  the URL can reach it; it goes away when you stop the tunnel.${RESET}\n"
     if command -v cloudflared &>/dev/null; then
-      info "Starting a Cloudflare quick tunnel — copy the https URL, Ctrl+C to stop."
+      info "Starting a Cloudflare quick tunnel. Configure its URL with 'flight-finder access origin <url>' in another terminal before signing in."
       cloudflared tunnel --url "http://localhost:${HOST_PORT}" || warn "Tunnel exited."
     else
       warn "cloudflared isn't installed."

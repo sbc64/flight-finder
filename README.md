@@ -54,11 +54,14 @@ hotels and cars with structured forms.
 curl -fsSL https://flight-finder.org/install.sh | bash
 ```
 
-If you have [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Codex](https://github.com/openai/codex) installed, the setup script detects it automatically. Otherwise, it asks you to paste an API key.
+The installer asks you to create the first Admin profile and shared password in
+your terminal. An unattended or desktop installation keeps sign-in disabled until
+you run `flight-finder access setup` locally, then reload the browser. Configure an AI
+provider in browser setup, or use the CLI subscription detected by the installer.
 
 Once it finishes:
 
-1. Open [localhost:3003](http://localhost:3003) and choose **Flights**, **Hotels**, or **Cars**.
+1. Open the address printed by the installer, enter the shared password, and select your Admin profile. Complete setup, then choose **Flights**, **Hotels**, or **Cars**.
 2. Search for a route, stay, or rental, review the details, and select what to track.
 3. Follow price history and configure alerts. Hotels and cars do not require a flight.
 
@@ -93,6 +96,42 @@ and stay, with at most 24 date/source combinations. Unverified prices, fees,
 occupancy, or requested policies are not guessed. Results can include usable
 offers alongside explicit provider errors. Configure a notification channel to
 receive alerts outside the app; approximate matches require explicit opt-in.
+
+### Flight price observations
+
+Each flight tracker runs through its outbound day and expires at the following
+midnight UTC. Return dates do not extend tracking. Trackers in a group expire
+individually according to their outbound dates.
+
+Pausing Scraping in Extraction Config holds background price checks and pending
+flight, hotel, and car price alerts. Resuming allows valid pending alerts to
+continue delivery. Channels that already accepted an alert are not sent it again.
+
+Flight tracker booking cards and date calendars use the latest observed fare for
+each flight, travel date and VPN location. The card shows when the price was
+observed. A failed or unsampled check can leave an older observation visible;
+the booking provider confirms current availability. Historical lows remain
+separate dated information. Price comparisons use one currency, without currency
+conversion, and current tracker filters apply after the latest observation is
+selected.
+
+### Pushover alerts
+
+In **Admin → Notifications**, add a **Pushover** channel with your application's
+API token and your user or group key. Both keys are stored encrypted and remain
+hidden when editing. Leave their fields blank to keep saved keys.
+
+The optional device field accepts comma-separated device names. An empty field
+sends to all devices. Pushover also sends to all active devices if a named device
+is no longer valid; ordinary delivery groups ignore device targeting. See the
+[Pushover API](https://pushover.net/api#users) for these provider rules.
+
+Priority defaults to `0`. Emergency priority `2` requires retry seconds (at
+least `30`) and expiry seconds (at most `10800`). Titles and messages are
+shortened to the provider's character limits; supplementary links longer than
+512 characters are omitted. Configure a public base URL to use short tracker
+links. A successful test confirms provider acceptance, which does not confirm
+that a device has received or acknowledged the alert.
 
 ### Car rental tracking
 
@@ -208,7 +247,68 @@ Every option below is a terminal command, so a headless VPS can both run **and**
 
 The installer offers to start the Cloudflare quick tunnel for you at the end, and these same methods are walked step by step in **Instance settings -> Reach it from other devices** inside the app.
 
-Multiple people connect to one instance with multi user mode (see the Multi user mode section below): each gets their own login (or a passwordless tap-to-sign-in face), trackers, profile avatar, and personal light/dark theme.
+#### Portainer and Docker Compose behind a reverse proxy
+
+Before signing in through a custom hostname or tunnel, configure its public
+origin. An origin includes the scheme, hostname, and optional port, without a
+path. Use the address in the browser, such as `https://flights.example.com`,
+rather than the proxy's internal address, such as `http://web:3003`.
+
+For a Portainer stack or a manually managed Compose installation, add `APP_URL`
+to the existing web service's container environment:
+
+```yaml
+services:
+  web:
+    environment:
+      APP_URL: https://flights.example.com
+```
+
+Merge this setting into your existing stack and preserve its other environment
+variables and volumes. Defining a Portainer stack variable alone does not pass
+it into the container; the service must reference it under `environment`.
+Redeploy the web service so the new environment takes effect. With Compose:
+
+```bash
+docker compose up -d --no-deps --force-recreate web
+```
+
+This repairs the `This address is not configured for login` error when the
+instance is still using the default `http://localhost:3003` origin. If the public
+address uses a nonstandard port, include it, for example
+`https://flights.example.com:8443`. Proxy headers alone do not authorize a login
+origin.
+
+A URL already saved in Instance settings or with `access origin` takes
+precedence over `APP_URL`. Update that saved URL if setting `APP_URL` does not
+change the permitted address. On an installation with the Flight Finder CLI,
+run this from a terminal on the server:
+
+```bash
+flight-finder access origin https://flights.example.com
+```
+
+For a manually managed stack without the host CLI, run the same command in the
+web container:
+
+```bash
+docker compose exec web node /app/packages/cli/dist/index.js access origin https://flights.example.com
+```
+
+The login origin is the saved URL, then `APP_URL`, then `http://localhost:3003`.
+The saved URL or `APP_URL` also supplies QR codes and notification links. Alerts
+omit links when neither is configured. Temporary tunnel URLs need reconfiguration
+when they change. Changing the hostname changes the passkey relying party;
+register passkeys again at the new hostname.
+
+The installer configures local aliases and the detected LAN IPv4 address for its
+selected port. A localhost-only desktop binding excludes LAN access. To restrict
+or extend the aliases, set `SIDEDOOR_PASSWORD_ORIGINS` to a JSON array of exact
+origins in the installed configuration and recreate the web container. An explicit
+list replaces the detected aliases; `[]` permits only the canonical origin.
+Rerunning the installer preserves saved ports and explicit origin settings.
+
+Multiple people connect to one instance with multi user mode (see the Multi user mode section below). Everyone enters with the same app password or a saved passkey, then chooses a profile. Trackers, avatars, and light or dark theme remain personal to each profile.
 
 ## Why Flight Finder?
 
@@ -351,19 +451,19 @@ Flight Finder needs an LLM for two things: parsing natural language queries and 
 |----------|------|------|-------|
 | **Claude Code** | Auto-detected (host `~/.claude`) | Free (Pro/Max plan) | Subscription CLI |
 | **Codex CLI** | Auto-detected (host `~/.codex`) | Free (ChatGPT Pro) | Subscription CLI |
-| **Anthropic** | `ANTHROPIC_API_KEY` | Pay-per-token | Claude Haiku 4.5 (default) |
-| **OpenAI** | `OPENAI_API_KEY` | Pay-per-token | GPT-4.1 Mini |
-| **Google** | `GOOGLE_AI_API_KEY` | Pay-per-token | Gemini 2.5 Flash |
+| **Anthropic** | Saved encrypted in setup or Settings | Pay-per-token | Claude Haiku 4.5 (default) |
+| **OpenAI** | Saved encrypted in setup or Settings | Pay-per-token | GPT-4.1 Mini |
+| **Google** | Saved encrypted in setup or Settings | Pay-per-token | Gemini 2.5 Flash |
 | **Ollama** | None (local) | Free | Select in admin UI |
 | **llama.cpp** | None (local) | Free | Select in admin UI |
 | **vLLM** | None (local) | Free | GPU-accelerated (port 8000) |
-| **OpenAI + custom URL** | `OPENAI_BASE_URL` | Varies | OpenRouter or any OpenAI-compatible endpoint |
+| **OpenAI + custom URL** | Endpoint and credential saved in Settings | Varies | OpenRouter or any OpenAI-compatible endpoint |
 
 **Three ways to use Flight Finder:**
 
 - **Subscription users** (Claude Pro/Max, ChatGPT Pro) -- auto-detected, auth tokens mounted read-only.
-- **API key users** -- paste a key, passed via env var, never written to disk.
-- **Local model users** -- select Ollama/llama.cpp/vLLM in the admin UI, type your model ID.
+- **API key users**: paste a key in setup or Settings. Sidedoor stores it encrypted.
+- **Local model users**: select Ollama, llama.cpp, or vLLM in the admin UI and save the endpoint and model.
 
 **Managing subscription CLIs:** Setup, Settings, and Admin show the installed CLI
 version and let you recheck availability without replacing saved choices. Codex
@@ -422,9 +522,50 @@ Flight Finder walks an ordered chain of price sources per query. The chain is ad
 
 Skyscanner and Kayak are off by default. Admin enables them in `/admin/config`; users then order them in `/account/settings`. When a source returns no flights the next source in the chain runs; an `all_filtered_out` result (real flights existed but query filters excluded them) short circuits the chain because changing sources cannot help.
 
+If one airline check succeeds while another fails, the scrape retains the
+successful fares and reports a partial result with the affected date, airline
+and failure category. It does not infer unavailable flights for that partially
+checked date. Fully checked dates keep the existing disappearance detection.
+Failed and unsampled dates retain their earlier observations. Check the booking
+provider to confirm live availability.
+
 For Skyscanner and Kayak to be production grade you would need residential proxies or paid CAPTCHA solving, neither of which Flight Finder ships. If those sources fail consistently for your route, leave them off.
 
 ## Managing Flight Finder
+
+### Updating an installed instance
+
+Run `flight-finder update` on the machine hosting the installation. The updater
+requires Python 3 and a Compose provider that supports JSON configuration output
+and `--no-env-resolution`. Unsupported providers stop before changing services.
+
+For installations using the historical updater, run the command twice for this
+upgrade. The first invocation downloads the new CLI but continues executing its
+old shell function. The second invocation runs the configuration migration.
+Subsequent updates refresh and execute the updater within one invocation.
+
+When no origin policy exists, the migration adds local login addresses using
+the actual published port. All-interface installations also include the detected
+LAN IPv4 address. Loopback-only desktop installations exclude LAN addresses.
+Explicit `APP_URL`, `SIDEDOOR_PASSWORD_ORIGINS` (including `[]`), and a canonical
+URL saved with `access origin` remain unchanged. Custom hostnames and tunnel URLs
+still need an explicit public origin. Use `APP_URL` in the container environment
+for Docker/Portainer, or `flight-finder access origin https://your-hostname` to
+update the saved URL. The saved URL takes precedence over `APP_URL`.
+
+The updater preserves existing configuration bytes and keeps a private
+`.env.before-update-*` backup when it adds origins. It checks health and the
+configured backend login policy before reporting success. External DNS, TLS,
+and proxy routing need separate verification. Missing owner setup is reported
+as an error with the local setup command.
+
+Failed pulls leave the running web service alone. Failures during database
+preparation or web recreation can interrupt service. Inspect `flight-finder logs`,
+fix the reported failure, then retry the update. Configuration backups do not
+roll back database migrations; check schema compatibility before reverting an image.
+An interrupted or timed-out updater retains its lock because a container operation
+may still be running. Inspect the runtime and stop that operation before removing
+the empty lock directory identified in the error and retrying.
 
 ```
 Usage: flight-finder [command]
@@ -441,13 +582,15 @@ Commands:
   uninstall    Remove Flight Finder and all data
   help         Show this help
 
-Account recovery (self hosted multi user mode):
-  reset-password <username> <password>   Set a new password for a user
-  disable-accounts                       Turn multi user mode off (no login required)
+Shared access (self hosted):
+  access setup                           Create the first Admin and shared password
+  access reset                           Replace the shared password locally
+  access list                            List Sidedoor principals
+  access device <principalId> [name]     Create a scoped API device token
 ```
 
 <details>
-<summary>Headless CLI</summary>
+<summary id="headless-cli">Headless CLI</summary>
 
 Run Flight Finder entirely in the terminal:
 
@@ -461,6 +604,37 @@ flight-finder --headless --view <id> --tmux           # Split grouped routes int
 ```
 
 Without `--headless`, `--view` opens the chart in your browser and `--list` opens the admin dashboard.
+
+Flight parsing is synchronous by default. Background mode is opt-in:
+
+```bash
+flight-finder --headless --parse-mode async
+flight-finder parse "JFK to LAX Friday" --mode async --json
+flight-finder parse "JFK to LAX Friday" --mode async --server https://flights.example.com --json
+```
+
+`parse` returns the existing parsed route and clarification fields. It does not
+create a tracker. Local background mode needs the database, initialized access
+and an owner; it can run without the web process. The local operator uses the
+canonical owner profile, or the authenticated profile selected by
+`FLIGHT_FINDER_SESSION`. Its worker claims only its own job and stops when the
+command finishes. Other workers can claim the same job first; the command then
+polls its private status.
+
+Server mode uses the existing `FLIGHT_FINDER_SESSION` cookie or
+`FLIGHT_FINDER_TOKEN` device credential, sends the server's exact origin and
+rejects redirects. A device credential admits the request without selecting a
+profile; those jobs use the returned anonymous capability. Server parsing
+requires no local database or provider configuration. Ctrl+C cancels an
+acknowledged job and waits for local execution to settle. An uncertain
+cancellation is reported explicitly. No worker survives a normal command exit.
+The interactive wizard's later preview and tracking still run locally.
+
+The installed `parse` command launches the packaged CLI in a one-off Compose
+container, with no web-health prerequisite or automatic service start. The
+existing `search` command retains its synchronous parsing behavior. See the
+[background API contract](API.md#optional-background-parsing) for retention,
+capacity and interrupted-worker recovery.
 
 ### Hotel tracking
 
@@ -478,9 +652,10 @@ flight-finder hotels pause <id>
 
 Use `--server <url>` or `FLIGHT_FINDER_URL` to select your server. For an
 authenticated instance, supply your `ft-session` cookie value through
-`FLIGHT_FINDER_SESSION` in the process environment. Private instances additionally
-accept the existing `FLIGHT_FINDER_TOKEN` machine access token. Credentials are sent only to the
-selected server; redirects are rejected. Hotel commands never change the flight
+`FLIGHT_FINDER_SESSION` in the process environment. Private instances also
+accept a Sidedoor device token through `FLIGHT_FINDER_TOKEN`. Create one locally
+with `flight-finder access device <principalId> [name]`. Credentials go only to
+the selected server; redirects are rejected. Hotel commands never change the flight
 backend or model configuration. `hotels --help` lists search polling,
 cancellation, resume, refresh, delete, and other commands. Structured searches
 use `hotels search --file search.json --wait`; see [API.md](API.md) for the full
@@ -636,17 +811,11 @@ pause/resume, deletion, renaming, and administrator reassignment commands.
 <details>
 <summary>Configuration</summary>
 
-All settings are in `~/.flight-finder/.env` (generated by the installer):
+Deployment settings are in `~/.flight-finder/.env` (generated by the installer). AI settings live in Sidedoor and are managed in the browser:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | -- | Anthropic API key |
-| `OPENAI_API_KEY` | -- | OpenAI API key |
-| `OPENAI_BASE_URL` | -- | Custom endpoint (vLLM, OpenRouter) |
-| `GOOGLE_AI_API_KEY` | -- | Google AI API key |
-| `OLLAMA_HOST` | `http://localhost:11434` | Ollama server address |
 | `POSTGRES_PASSWORD` | `postgres` | Database password |
-| `ADMIN_PASSWORD` | Auto-generated | Admin panel password |
 | `CRON_ENABLED` | `true` | Enable built-in scrape scheduler |
 | `CRON_INTERVAL_HOURS` | `3` | Hours between scrape runs |
 | `HOST_PORT` | `3003` | Host port for Flight Finder |
@@ -654,184 +823,33 @@ All settings are in `~/.flight-finder/.env` (generated by the installer):
 </details>
 
 <details>
-<summary>Multi user mode (households)</summary>
+<summary>One password, separate profiles</summary>
 
-Self-hosting Flight Finder with your spouse, your roommates, or your whole
-family? Multi user mode gives each person their own login, their own
-trackers, and their own preferences. Everyone watches their own flights, hotels, and cars
-without seeing each other's dashboards. You stay admin.
+Sidedoor owns app admission, the shared password, passkeys,
+sessions, and API device tokens. Flight Finder's
+`User` rows contain product preferences only.
 
-#### When you want this
+Run `flight-finder access setup` locally to create the first Admin profile and
+shared password before opening the app. After
+entering it, a visitor can save a passkey with Apple Passwords or another
+WebAuthn manager before choosing a profile. A saved passkey opens the picker
+on later visits. The entry screen shows only Password and Continue. Admin can
+revoke passkeys in App access at `/access/security`.
 
-- Two or more people sharing one self-hosted instance
-- Each person chooses which flights, hotels, or cars to track
-- Different default currencies or preferred airlines per person
-- You want the admin panel back to yourself
+Anyone admitted to the app can select the first Admin profile and manage
+settings. Selecting another profile removes Admin access. Admin manages member
+profiles at `/admin/users`. Members have separate trackers and preferences and
+need no second password. `/account` and `/account/settings` use the selected
+profile.
 
-If you're the only user, leave it off — solo mode is simpler.
-
-#### Turning it on
-
-You can enable multi user mode two ways:
-
-1. **During setup**: the last (optional) step of the setup wizard asks
-   "Run Flight Finder for a household?". Flip it on, pick a username and
-   password, and you're done.
-2. **Later from Settings**: open `/settings` -> Multi user mode and
-   toggle it on. Same form, no restart needed.
-
-When you enable, three things happen atomically:
-
-1. Your first admin User is created (the username and password you typed)
-2. `ExtractionConfig.multiUserMode` flips to true
-3. Every existing tracker you already had is reassigned to your new
-   admin account, so nothing disappears
-
-#### Day to day
-
-Once enabled, Flight Finder behaves like a normal multi-account app:
-
-- `/login` replaces the password-only admin form — same page for admins
-  and non-admins (post-login redirect picks `/admin` vs `/account` based
-  on the user's role)
-- Each user has `/account` showing only their own trackers, reached from
-  an avatar menu in the top-right that is the same on every page
-- Each user has `/account/settings` for currency, country, preferred
-  airlines, cabin class, and a **personal theme**. Themes come as colour
-  families (Altitude, Midnight, Cyberpunk, Tron, Autumn, Solar), each with
-  a matching light and dark palette; the toggle flips within the chosen
-  family. Members override the admin's instance default with their own.
-- Members can be **passwordless**: leave their password blank and the
-  `/login` screen becomes a "Who's using Flight Finder?" picker where each
-  person taps their face to sign in, Netflix style. Add a password only if
-  the instance is exposed to the public internet.
-- You (admin) get a new `/admin/users` page to add household members,
-  reset their passwords, promote them to admin, or delete them
-- The landing search bar is gated on a session — anonymous `POST
-  /api/queries` returns 401 so no orphan trackers leak in
-- Share links `/q/[id]` stay public — that's the whole point of a share
-  link; you can still send a chart to anyone
-
-A one-time banner on `/admin/users` reminds you to reassign any trackers
-that got backfilled to you but actually belong to a household member.
-Click into `/admin/queries`, edit the tracker, set `userId` to the
-right person.
-
-#### What it does NOT do
-
-- It is **not** offered on flight-finder.org — the public site is single
-  tenant by design and will never have signup
-- It does **not** introduce email, password reset flows, or OAuth —
-  admin creates accounts manually and resets passwords from the panel
-- It does **not** restrict cron, the headless CLI's read views, or
-  share links — those work the same in both modes
-
-#### Locked out?
-
-Forgot the admin password, or want the accounts gone entirely? Two recovery
-commands run from the host. They exec inside the `web` container, so it has
-to be running:
+If the shared password is lost, reset it locally on the server:
 
 ```bash
-flight-finder reset-password <username> <new-password>   # set a known password, keep accounts
-flight-finder disable-accounts                           # turn multi user mode off entirely
+flight-finder access reset
 ```
 
-`reset-password` sets a new password for any user; log in with it, then
-manage everyone else from `/admin/users`. `disable-accounts` flips multi
-user mode off and clears the stored admin credential, dropping the instance
-back to solo self hosted mode where no login is required at all. Your
-trackers survive either way. (The password you pass to `reset-password`
-is visible in your shell history and in the host process list while the
-command runs, so treat it as throwaway and change it once you are back in.)
-
-Never enabled multi user mode and forgot the solo admin password instead?
-Set `ADMIN_PASSWORD` in `~/.flight-finder/.env` and restart.
-
-#### Screenshots
-
-<details>
-<summary>Setup wizard - new "Accounts" step</summary>
-
-The wizard gets one new optional step at the end (self-hosted only).
-Skip it if you're solo.
-
-<img src="assets/accounts/03-setup-step3-accounts-skip.png" alt="Setup wizard accounts step (skip)" width="100%">
-
-Flip the toggle on and the form expands for the admin username and
-password:
-
-<img src="assets/accounts/04-setup-step3-accounts-fill.png" alt="Setup wizard accounts step (filled)" width="100%">
-
-</details>
-
-<details>
-<summary>Login - unified form</summary>
-
-One login page for everyone. Post-login redirect picks `/admin` or
-`/account` based on whether the user is admin.
-
-<img src="assets/accounts/05-login-empty.png" alt="Unified login form" width="100%">
-
-</details>
-
-<details>
-<summary>Admin dashboard - new "Users" link</summary>
-
-The admin nav gets a "Users" link and a Logout button in multi user
-mode (the existing self-hosted nav had no logout because there was no
-session).
-
-<img src="assets/accounts/06-admin-dashboard-with-users-link.png" alt="Admin dashboard with Users link" width="100%">
-
-</details>
-
-<details>
-<summary>Admin users page - backfill banner + table</summary>
-
-First visit after enabling shows a dismissible banner with the backfill
-count. Add new household members with the form below.
-
-<img src="assets/accounts/07-admin-users-empty.png" alt="Admin users page with backfill banner" width="100%">
-
-After adding a second user:
-
-<img src="assets/accounts/09-admin-users-with-partner.png" alt="Admin users page with two users" width="100%">
-
-</details>
-
-<details>
-<summary>Settings - multi user mode section</summary>
-
-Once enabled, Settings shows a link to the user management page.
-
-<img src="assets/accounts/10-settings-multi-user-enabled.png" alt="Settings multi user mode section" width="100%">
-
-</details>
-
-<details>
-<summary>Account - per user trackers</summary>
-
-Each non-admin user sees only their own trackers. Empty state for a
-new account looks like this:
-
-<img src="assets/accounts/11-account-empty-partner.png" alt="Account page empty state for a non-admin user" width="100%">
-
-The matching settings page lets each person set their own defaults:
-
-<img src="assets/accounts/12-account-settings-partner.png" alt="Account settings form for currency, country, airlines, cabin class" width="100%">
-
-</details>
-
-<details>
-<summary>Landing - welcome line for logged-in users</summary>
-
-Small "Signed in as ..." line replaces the silent state from solo
-mode, with quick links to `/account` and logout.
-
-<img src="assets/accounts/13-landing-signed-in.png" alt="Landing page welcome line" width="100%">
-
-</details>
+The command asks for a new password without echoing it. Reset revokes existing
+sessions and passkeys. Enroll a new passkey after entering the app.
 
 </details>
 
@@ -889,7 +907,7 @@ curl -s http://localhost:3003/api/queries/{id}/prices | jq .
 <details>
 <summary>Settings</summary>
 
-Access at `/admin` (no login required on self-hosted instances):
+Owner access is required at `/admin`:
 
 - **Manage queries** -- pause, resume, delete, adjust scrape frequency
 - **Configure LLM** -- choose extraction provider and model
@@ -913,8 +931,29 @@ npm install
 docker compose up -d db redis
 npm run db:push
 npm run db:generate
+npm run cli -- access initialize
+npm run cli -- access setup
 npm run dev
 ```
+
+### Shared backend initialization
+
+Flight Finder uses Sidedoor for access and provider credentials. Initialize it
+before the first start, with every process that writes to the database stopped.
+
+For a Compose installation, after stopping external writers:
+
+```bash
+docker compose stop web
+docker compose up -d --no-recreate db redis
+docker compose run --rm --no-deps -e SIDEDOOR_PREPARE_ONLY=true web
+docker compose up -d
+```
+
+Preparation applies the schema and creates Sidedoor access and provider state. On
+a fresh install run `npm run cli -- access setup` locally before starting the web
+app. Repeating initialization preserves stored passwords, passkeys,
+sessions, provider credentials, and policy.
 
 <details>
 <summary>Tech Stack</summary>
@@ -1018,3 +1057,13 @@ This software is provided as-is for personal and educational use.
 ## License
 
 MIT
+
+## Dead-code checks
+
+The `Dead code` workflow runs on pull requests, main-branch pushes, and weekly.
+It uses the pinned [shared maintenance action](https://github.com/affromero/repo-maintenance)
+to reject new findings, stale reviewed exceptions, and scanner failures. Reports
+are attached to each workflow run. Dependabot updates the shared action and Knip.
+
+Keep runtime entry points in `knip.json`. Any retained finding in
+`.maintenance-exceptions.json` needs an exact identity and a review reason.

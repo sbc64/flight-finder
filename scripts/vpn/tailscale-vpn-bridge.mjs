@@ -98,11 +98,21 @@ export function createTailscaleVpnBridge({
     }
     let exitIp;
     if (target) {
-      const probe = JSON.parse(await command('curl', [
-        '--silent', '--show-error', '--fail', '--max-time', '12', '--noproxy', '',
-        '--proxy', proxyUrl.href, 'https://am.i.mullvad.net/json',
-      ], signal));
-      if (probe?.mullvad_exit_ip !== true || typeof probe.ip !== 'string' || !isIP(probe.ip)) throw new Error('Proxy traffic is not exiting through Mullvad');
+      // The WireGuard tunnel to a freshly selected exit node can take a few
+      // seconds to carry traffic; retry the probe instead of failing the
+      // whole switch on a single timed-out request.
+      let probe;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          probe = JSON.parse(await command('curl', [
+            '--silent', '--show-error', '--fail', '--max-time', '12', '--noproxy', '',
+            '--proxy', proxyUrl.href, 'https://am.i.mullvad.net/json',
+          ], signal));
+          if (probe?.mullvad_exit_ip === true && typeof probe.ip === 'string' && isIP(probe.ip)) break;
+        } catch { /* retry */ }
+        if (attempt < 4) await pause(2_000, undefined, { signal });
+      }
+      if (!probe || probe?.mullvad_exit_ip !== true || typeof probe.ip !== 'string' || !isIP(probe.ip)) throw new Error('Proxy traffic is not exiting through Mullvad');
       exitIp = probe.ip;
       const after = await status(signal);
       if (after.ExitNodeStatus?.ID !== target.ID || !observation(after).connected) throw new Error('Exit node changed during verification');

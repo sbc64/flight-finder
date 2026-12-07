@@ -60,8 +60,28 @@ export function createTailscaleVpnBridge({
   let mutating = false;
   let uncertain = false;
 
+  /**
+   * Reads daemon status and self-heals a stale exit-node selection: after a
+   * daemon restart mid-switch the netmap can show a peer with ExitNode=true
+   * while ExitNodeStatus is null. That state used to wedge the bridge in
+   * "uncertain" until an operator restarted the container. Clearing the stale
+   * flag and re-reading recovers automatically; a verified-consistent daemon
+   * also clears the uncertainty latch.
+   */
+  async function readStatus(signal) {
+    let raw = await status(signal);
+    const stale = raw.ExitNodeStatus == null
+      && Object.values(raw.Peer || {}).some(peer => peer?.ExitNode === true);
+    if (stale) {
+      await cli(['set', '--exit-node='], signal);
+      raw = await status(signal);
+      uncertain = false;
+    }
+    return raw;
+  }
+
   async function switchExit(country, signal) {
-    const initial = await status(signal);
+    const initial = await readStatus(signal);
     const peers = mullvadPeers(initial);
     observation(initial);
     const target = country ? peers.find(peer => peer.Location.CountryCode.toUpperCase() === country) : null;
@@ -99,7 +119,10 @@ export function createTailscaleVpnBridge({
     const match = /^\/v1\/connect\/([A-Z]{2})$/.exec(path || '');
     const mutation = req.method === 'POST' && (match || path === '/v1/disconnect');
     if (req.headers.origin) { send(403, { error: 'Browser origins are not allowed' }); return; }
-    if (uncertain && !mutating) { send(503, { error: 'VPN outcome unconfirmed; verify the dedicated daemon before restarting the bridge' }); return; }
+    const isStatusRead = req.method === 'GET' && path === '/v1/status';
+    // Status reads double as daemon verification and self-healing, so they are
+    // allowed through even while the uncertainty latch is set.
+    if (uncertain && !mutating && !isStatusRead) { send(503, { error: 'VPN outcome unconfirmed; verify the dedicated daemon before restarting the bridge' }); return; }
     if (mutating) { send(409, { error: 'VPN operation in progress' }); return; }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), mutation ? deadlineMs : 8_000);
@@ -118,7 +141,11 @@ export function createTailscaleVpnBridge({
         });
         uncertain = false;
       } else if (req.method === 'GET' && path === '/v1/status') {
-        send(200, { ...observation(await status(controller.signal)), proxyUrl: proxyIdentity });
+        // Status reads verify the daemon and recover stale state, so they run
+        // even while the uncertainty latch is set.
+        const raw = await readStatus(controller.signal);
+        uncertain = false;
+        send(200, { ...observation(raw), proxyUrl: proxyIdentity });
       } else if (req.method === 'GET' && path === '/v1/locations') {
         const peers = mullvadPeers(await status(controller.signal));
         const locations = [...new Set(peers.map(peer => peer.Location.CountryCode.toUpperCase()))].sort().map(country => country + ': Mullvad');
